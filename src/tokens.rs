@@ -370,12 +370,41 @@ struct Token {
     col: String,
     /// Selector (`:root` for the root mode) → value.
     vals: BTreeMap<String, Val>,
+    /// A unit ambiguity report, if this token survives alias validation.
+    unitless: Option<String>,
 }
 
 /// Render `vars` (`{snapshot, variables}`, as `figmog vars --snapshot`
 /// returns it) to CSS. Errors: no current snapshot, an invalid or
 /// ambiguous mode mapping, a name collision.
 pub fn export_css(vars: &Value, opts: &ExportOptions) -> Result<Export, String> {
+    render_css(&prepare_export(vars, opts)?)
+}
+
+/// A validated snapshot with the mode selection used by both CSS rendering
+/// and spec value matching.
+pub(crate) struct PreparedExport<'a> {
+    snapshot: &'a Value,
+    all: BTreeMap<String, Var<'a>>,
+    report: BTreeSet<ReportEntry>,
+    cols: BTreeMap<String, ColModes>,
+    format: Format,
+    pub(crate) theme: Option<Theme>,
+}
+
+impl PreparedExport<'_> {
+    pub(crate) fn root_modes(&self) -> BTreeMap<String, String> {
+        self.cols
+            .iter()
+            .map(|(key, c)| (key.clone(), c.root.clone()))
+            .collect()
+    }
+}
+
+pub(crate) fn prepare_export<'a>(
+    vars: &'a Value,
+    opts: &ExportOptions,
+) -> Result<PreparedExport<'a>, String> {
     let snapshot = &vars["snapshot"];
     let state = snapshot["state"].as_str().unwrap_or("none");
     if state != "current" {
@@ -439,6 +468,44 @@ pub fn export_css(vars: &Value, opts: &ExportOptions) -> Result<Export, String> 
     }
 
     let cols = resolve_modes(&all, opts)?;
+    let mut dark = cols.values().filter_map(|c| {
+        let (mode, _) = c
+            .sels
+            .iter()
+            .find(|(_, selector)| *selector == DARK_SELECTOR)?;
+        Some((c, mode))
+    });
+    let theme = match (dark.next(), dark.next()) {
+        (Some((c, mode)), None) => Some(Theme {
+            collection: c.name.clone(),
+            collection_id: c.id.clone(),
+            light_mode_id: c.root.clone(),
+            dark_mode_id: mode.clone(),
+            light_mode: c.label(&c.root).to_string(),
+            dark_mode: c.label(mode).to_string(),
+        }),
+        _ => None,
+    };
+    Ok(PreparedExport {
+        snapshot,
+        all,
+        report,
+        cols,
+        format: opts.format,
+        theme,
+    })
+}
+
+pub(crate) fn render_css(prepared: &PreparedExport<'_>) -> Result<Export, String> {
+    let PreparedExport {
+        snapshot,
+        all,
+        report,
+        cols,
+        format,
+        theme,
+    } = prepared;
+    let mut report = report.clone();
 
     // First pass: type, name and per-mode values.
     let mut tokens: BTreeMap<String, Token> = BTreeMap::new();
@@ -503,9 +570,6 @@ pub fn export_css(vars: &Value, opts: &ExportOptions) -> Result<Export, String> 
             report.insert(entry(&v.id, &v.name, &why));
             continue;
         }
-        if let Some(why) = unitless {
-            report.insert(entry(&v.id, &v.name, &why));
-        }
         tokens.insert(
             v.id.clone(),
             Token {
@@ -513,6 +577,7 @@ pub fn export_css(vars: &Value, opts: &ExportOptions) -> Result<Export, String> 
                 kind,
                 col: v.collection_key.clone(),
                 vals,
+                unitless,
             },
         );
     }
@@ -541,7 +606,7 @@ pub fn export_css(vars: &Value, opts: &ExportOptions) -> Result<Export, String> 
     // Alias cycles, in any combination of modes: CSS would make every
     // variable on one invalid, so they are skipped (their aliases drop
     // below).
-    for (id, why) in alias_cycles(&tokens, &cols) {
+    for (id, why) in alias_cycles(&tokens, cols) {
         tokens.remove(&id);
         report.insert(entry(&id, &name_of(&id), &why));
     }
@@ -587,32 +652,25 @@ pub fn export_css(vars: &Value, opts: &ExportOptions) -> Result<Export, String> 
         tokens.remove(&id);
         report.insert(entry(&id, &name_of(&id), &why));
     }
-    // Drop aliases to variables that aren't exported, until none remain
-    // (an alias chain to a skipped variable drops as a whole).
-    loop {
-        let dangling: Vec<(String, String)> = tokens
-            .iter()
-            .filter_map(|(id, t)| {
-                t.vals.values().find_map(|val| match val.target() {
-                    Some(target) if !tokens.contains_key(target) => {
-                        Some((id.clone(), target.to_string()))
-                    }
-                    _ => None,
-                })
-            })
-            .collect();
-        if dangling.is_empty() {
-            break;
-        }
-        for (id, target) in dangling {
-            tokens.remove(&id);
+    let dangling: Vec<_> = unavailable_aliases(&tokens)
+        .into_iter()
+        .map(|(id, target)| {
             report.insert(entry(
-                &id,
-                &name_of(&id),
+                id,
+                &name_of(id),
                 &format!("aliases {target}, which is not exported: skipped"),
             ));
-        }
+            id.to_string()
+        })
+        .collect();
+    for id in dangling {
+        tokens.remove(&id);
     }
+    report.extend(
+        tokens
+            .iter()
+            .filter_map(|(id, token)| Some(entry(id, &name_of(id), token.unitless.as_deref()?))),
+    );
 
     // Collisions: custom property names first, then theme names against
     // every name already in use. Identity is the variable id within its
@@ -646,7 +704,7 @@ pub fn export_css(vars: &Value, opts: &ExportOptions) -> Result<Export, String> 
     let mut theme_by_id: BTreeMap<String, String> = BTreeMap::new();
     let mut theme_reference: BTreeMap<String, String> = BTreeMap::new();
     let mut theme_inline: BTreeMap<String, String> = BTreeMap::new();
-    if opts.format == Format::Tailwind {
+    if *format == Format::Tailwind {
         let mut theme_names: BTreeMap<String, &str> = BTreeMap::new();
         for (id, t) in &tokens {
             let Some(prefix) = t.kind.namespace() else {
@@ -813,26 +871,6 @@ pub fn export_css(vars: &Value, opts: &ExportOptions) -> Result<Export, String> 
     block(&mut css, "@theme reference", &theme_reference);
     block(&mut css, "@theme inline", &theme_inline);
 
-    let dark: Vec<&ColModes> = by_name_cols
-        .iter()
-        .copied()
-        .filter(|c| c.sels.values().any(|s| s == DARK_SELECTOR))
-        .collect();
-    let theme = match dark.as_slice() {
-        [c] => c
-            .sels
-            .iter()
-            .find(|(_, s)| *s == DARK_SELECTOR)
-            .map(|(m, _)| Theme {
-                collection: c.name.clone(),
-                collection_id: c.id.clone(),
-                light_mode_id: c.root.clone(),
-                dark_mode_id: m.clone(),
-                light_mode: c.labels.get(&c.root).unwrap_or(&c.root).clone(),
-                dark_mode: c.labels.get(m).unwrap_or(m).clone(),
-            }),
-        _ => None,
-    };
     let mut modes = Vec::new();
     for c in &by_name_cols {
         modes.push(ModeMapping {
@@ -865,14 +903,11 @@ pub fn export_css(vars: &Value, opts: &ExportOptions) -> Result<Export, String> 
     }
     Ok(Export {
         css,
-        format: opts.format,
+        format: *format,
         tokens: tokens.len(),
-        theme,
+        theme: theme.clone(),
         modes,
-        root_modes: cols
-            .iter()
-            .map(|(key, c)| (key.clone(), c.root.clone()))
-            .collect(),
+        root_modes: prepared.root_modes(),
         report: report.into_iter().collect(),
         theme_names: theme_by_id,
         units: tokens
@@ -886,6 +921,43 @@ pub fn export_css(vars: &Value, opts: &ExportOptions) -> Result<Export, String> 
             .collect(),
         ids,
     })
+}
+
+/// Propagate unavailable targets through every mode, visiting dependents
+/// in waves to preserve the first failing edge in selector order.
+fn unavailable_aliases(tokens: &BTreeMap<String, Token>) -> BTreeMap<&str, &str> {
+    let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut unavailable = BTreeSet::new();
+    for (id, token) in tokens {
+        for target in token.vals.values().filter_map(Val::target) {
+            dependents.entry(target).or_default().push(id);
+            if !tokens.contains_key(target) {
+                unavailable.insert(target);
+            }
+        }
+    }
+    let mut skipped = BTreeMap::new();
+    while !unavailable.is_empty() {
+        let mut next = BTreeSet::new();
+        for id in unavailable
+            .iter()
+            .flat_map(|target| dependents.remove(target).into_iter().flatten())
+        {
+            if skipped.contains_key(id) {
+                continue;
+            }
+            let target = tokens[id]
+                .vals
+                .values()
+                .filter_map(Val::target)
+                .find(|target| unavailable.contains(target))
+                .expect("dependent references an unavailable target");
+            skipped.insert(id, target);
+            next.insert(id);
+        }
+        unavailable = next;
+    }
+    skipped
 }
 
 fn entry(id: &str, name: &str, reason: &str) -> ReportEntry {
