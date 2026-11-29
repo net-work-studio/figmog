@@ -30,13 +30,14 @@
 mod css;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use serde_json::{Map, Value, json};
 
 use crate::assets::AssetIndex;
 use crate::deep_json::OwnedValue;
 use crate::map::CodeMap;
-use crate::tokens::{ExportOptions, color, export_css};
+use crate::tokens::{ExportOptions, color, prepare_export, render_css};
 use css::{Css, CssVal, num, px};
 
 /// One authoritative variable row of `figmog vars --snapshot`.
@@ -144,7 +145,7 @@ const VECTOR_LIKE: [&str; 5] = [
 ];
 
 /// The recorded layout properties the `design` layer copies verbatim.
-const DESIGN_KEYS: [&str; 41] = [
+const DESIGN_KEYS: [&str; 42] = [
     "absoluteBoundingBox",
     "clipsContent",
     "constraints",
@@ -152,6 +153,7 @@ const DESIGN_KEYS: [&str; 41] = [
     "counterAxisAlignItems",
     "counterAxisSizingMode",
     "counterAxisSpacing",
+    "explicitVariableModes",
     "gridChildHorizontalAlign",
     "gridChildVerticalAlign",
     "gridColumnAnchorIndex",
@@ -198,7 +200,13 @@ const DESIGN_STYLE_KEYS: [&str; 5] = [
     "textTruncation",
 ];
 
-/// Build the spec. `tree` is the `figmog_subtree` answer for the node;
+/// The `figmog_subtree` answer and mode pins from ancestors outside it.
+pub(crate) struct SpecTree<'a> {
+    pub root: &'a Value,
+    pub inherited_modes: BTreeMap<String, String>,
+}
+
+/// Build the spec for `tree`.
 /// `vars` the `figmog_vars {snapshot: true}` answer; `components` maps a
 /// component id to `{name, key, remote, component_set}` for the subtree's
 /// instances ([`component_ids`]); `tokens` the token export options (the
@@ -208,8 +216,8 @@ const DESIGN_STYLE_KEYS: [&str; 5] = [
 /// fills each mapped instance's `code_component`; `assets` the project's
 /// asset manifest (NWS-2952), which names the exported icon component
 /// and image file in `content.assets`.
-pub fn build(
-    tree: &Value,
+pub(crate) fn build(
+    tree: SpecTree<'_>,
     vars: &Value,
     components: &Value,
     tokens: &ExportOptions,
@@ -217,23 +225,33 @@ pub fn build(
     map: Option<&CodeMap>,
     assets: Option<&AssetIndex>,
 ) -> Value {
-    let (css, theme, theme_names, units, roots, css_unavailable) = match export_css(vars, tokens) {
+    let prepared = prepare_export(vars, tokens);
+    let rendered = prepared
+        .as_ref()
+        .map_err(String::clone)
+        .and_then(render_css);
+    let (css, theme_names, units, theme, roots, css_unavailable) = match rendered {
         Ok(export) => (
             export.names,
-            export.theme,
             export.theme_names,
             export.units,
+            export.theme,
             export.root_modes,
             Value::Null,
         ),
-        Err(e) => (
-            BTreeMap::new(),
-            None,
-            BTreeMap::new(),
-            BTreeMap::new(),
-            BTreeMap::new(),
-            Value::String(e),
-        ),
+        Err(error) => {
+            let (theme, roots) = prepared
+                .map(|p| (p.theme.clone(), p.root_modes()))
+                .unwrap_or_default();
+            (
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                theme,
+                roots,
+                Value::String(error),
+            )
+        }
     };
     let mut tokens = Tokens::new(vars, css, theme_names, &roots);
     tokens.units = units;
@@ -246,14 +264,17 @@ pub fn build(
         unsupported: BTreeSet::new(),
         consumed: BTreeSet::new(),
         style_base: "/style".into(),
+        modes: Rc::default(),
+        mode_dependents: BTreeMap::new(),
     };
     let node = cx.node(
-        tree,
+        tree.root,
         &Up {
             kind: Parent::Root,
             bbox: None,
             margin: None,
             border: None,
+            modes: Rc::new(tree.inherited_modes),
         },
     );
     let unsupported: Vec<Value> = cx
@@ -267,6 +288,15 @@ pub fn build(
     let mut out = json!({"tokens_snapshot": snapshot, "unsupported": unsupported});
     out["node"] = node;
     out
+}
+
+/// The explicit collection and mode IDs recorded on one node.
+pub(crate) fn explicit_modes(node: &Value) -> impl Iterator<Item = (&str, &str)> {
+    node["explicitVariableModes"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(collection, mode)| Some((collection.as_str(), mode.as_str()?)))
 }
 
 /// The component ids of every INSTANCE in `tree`, and of every component
@@ -330,9 +360,10 @@ impl<'a> Tokens<'a> {
                 },
             );
         }
+        let mut resolved = BTreeMap::new();
         let root = all
             .keys()
-            .filter_map(|id| Some((id.clone(), root_value(&all, roots, id, 0)?)))
+            .filter_map(|id| Some((id.clone(), root_value(&all, roots, id, &mut resolved)?)))
             .collect();
         Tokens {
             vars: all,
@@ -341,6 +372,34 @@ impl<'a> Tokens<'a> {
             units: BTreeMap::new(),
             root,
         }
+    }
+
+    /// Variables in the collection, and any aliases that can reach them.
+    /// CSS can select another mode, so any mode's alias edge can matter.
+    fn mode_dependents(&self, collection: &str) -> BTreeSet<&str> {
+        let mut reverse_aliases: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for (id, variable) in &self.vars {
+            if variable.collection_key == collection {
+                seen.insert(id.as_str());
+            }
+            for value in variable.values.values() {
+                if value["type"] == "VARIABLE_ALIAS"
+                    && let Some(target) = value["id"].as_str()
+                {
+                    reverse_aliases.entry(target).or_default().push(id);
+                }
+            }
+        }
+        let mut pending: Vec<&str> = seen.iter().copied().collect();
+        while let Some(id) = pending.pop() {
+            for &alias in reverse_aliases.get(id).into_iter().flatten() {
+                if seen.insert(alias) {
+                    pending.push(alias);
+                }
+            }
+        }
+        seen
     }
 
     /// A bound value: the token, its CSS name, the raw value, and the
@@ -405,28 +464,51 @@ fn is_unbound_zero(e: &Value) -> bool {
     e.get("variable_id").is_none() && e["raw"].as_f64() == Some(0.0)
 }
 
-/// A variable's value in its root mode, aliases followed (bounded, so a
-/// cyclic snapshot can't loop).
+/// A variable's value in its root mode. Follow aliases without a depth
+/// limit, rejecting actual cycles and memoizing both values and failures
+/// so shared alias tails are resolved only once.
 fn root_value(
     all: &BTreeMap<String, Var>,
     roots: &BTreeMap<String, String>,
     id: &str,
-    depth: usize,
+    resolved: &mut BTreeMap<String, Option<Lit>>,
 ) -> Option<Lit> {
-    let v = all.get(id)?;
-    let mode = roots.get(&v.collection_key).or(v.default_mode.as_ref())?;
-    let raw = v.values.get(mode)?;
-    if raw["type"] == "VARIABLE_ALIAS" {
-        return (depth < 32)
-            .then(|| root_value(all, roots, raw["id"].as_str()?, depth + 1))
-            .flatten();
+    let mut current = id;
+    let mut visited = BTreeSet::new();
+    let mut path = Vec::new();
+    let value = loop {
+        if let Some(value) = resolved.get(current) {
+            break value.clone();
+        }
+        if !visited.insert(current) {
+            break None;
+        }
+        path.push(current.to_string());
+        let Some(v) = all.get(current) else {
+            break None;
+        };
+        let mode = roots.get(&v.collection_key).or(v.default_mode.as_ref());
+        let Some(raw) = mode.and_then(|mode| v.values.get(mode)) else {
+            break None;
+        };
+        if raw["type"] == "VARIABLE_ALIAS" {
+            let Some(target) = raw["id"].as_str() else {
+                break None;
+            };
+            current = target;
+            continue;
+        }
+        break match v.resolved_type.as_str() {
+            "COLOR" => color(raw).map(Lit::Color),
+            "FLOAT" => raw.as_f64().map(Lit::Number),
+            "STRING" => raw.as_str().map(|s| Lit::Text(s.to_string())),
+            _ => None,
+        };
+    };
+    for id in path {
+        resolved.insert(id, value.clone());
     }
-    match v.resolved_type.as_str() {
-        "COLOR" => color(raw).map(Lit::Color),
-        "FLOAT" => raw.as_f64().map(Lit::Number),
-        "STRING" => raw.as_str().map(|s| Lit::Text(s.to_string())),
-        _ => None,
-    }
+    value
 }
 
 /// The variable id an alias (or an array of aliases) names. `Err` when an
@@ -581,6 +663,8 @@ struct Up {
     /// The parent's CSS border width (a stroke included in layout): CSS
     /// offsets an absolute child from the padding box, inside it.
     border: Option<CssVal>,
+    /// Effective Figma mode pins, shared by descendants until overridden.
+    modes: Rc<BTreeMap<String, String>>,
 }
 
 /// What a node is as a container.
@@ -608,6 +692,9 @@ struct Cx<'a> {
     /// Where the type style read by [`Cx::binding`] lives in the node
     /// (`/style`, or a run's `/styleOverrideTable/<n>`).
     style_base: String,
+    modes: Rc<BTreeMap<String, String>>,
+    /// Only computed for collections pinned within the spec's context.
+    mode_dependents: BTreeMap<String, BTreeSet<&'a str>>,
 }
 
 /// `SOLID` paint color as `#rrggbb[aa]`, the paint's opacity folded into
@@ -861,7 +948,22 @@ impl Cx<'_> {
     /// unsupported when the export's unit can't be converted — else the
     /// raw value. `None` when neither exists.
     fn css_value(&mut self, id: &str, prop: &str, e: &Value, want: Want) -> Option<CssVal> {
-        if let Some(var) = e["variable_id"].as_str()
+        let var = e["variable_id"].as_str();
+        if let Some(var) = var
+            && let Some((collection, mode)) = self.modes.iter().find(|(collection, _)| {
+                self.mode_dependents
+                    .entry((*collection).clone())
+                    .or_insert_with(|| self.tokens.mode_dependents(collection))
+                    .contains(var)
+            })
+        {
+            self.unsupported(
+                id,
+                format!("{prop}: variable {var} depends on explicitVariableModes ({collection} = {mode}): CSS not specified"),
+            );
+            return None;
+        }
+        if let Some(var) = var
             && let Some(name) = self.tokens.css.get(var)
         {
             let plain = CssVal {
@@ -956,6 +1058,10 @@ impl Cx<'_> {
     }
 
     fn node_shallow<'n>(&mut self, n: &'n Value, up: &Up) -> (Value, Vec<(&'n Value, Up)>) {
+        self.modes = Rc::clone(&up.modes);
+        for (collection, mode) in explicit_modes(n) {
+            Rc::make_mut(&mut self.modes).insert(collection.to_string(), mode.to_string());
+        }
         let id = n["id"].as_str().unwrap_or_default().to_string();
         let node_type = n["type"].as_str().unwrap_or_default().to_string();
         let mut out = Map::new();
@@ -1056,10 +1162,11 @@ impl Cx<'_> {
         if !layout.is_empty()
             && let Some(b) = n.get("absoluteBoundingBox")
         {
-            layout.insert(
-                "size".into(),
-                json!({"width": b["width"], "height": b["height"]}),
-            );
+            let size = Map::from_iter([
+                ("width".into(), copy_value(&b["width"])),
+                ("height".into(), copy_value(&b["height"])),
+            ]);
+            layout.insert("size".into(), Value::Object(size));
         }
         if !layout.is_empty() {
             out.insert("layout".into(), Value::Object(layout));
@@ -1189,6 +1296,7 @@ impl Cx<'_> {
                 bbox,
                 margin: margin.clone().filter(|_| in_flow && seen_in_flow),
                 border: border.clone(),
+                modes: Rc::clone(&self.modes),
             };
             seen_in_flow |= in_flow;
             children.push((k, child_up));
@@ -2174,18 +2282,28 @@ impl Cx<'_> {
             },
         );
         if style["textTruncation"] == "ENDING" || resize == Some("TRUNCATE") {
-            match style["maxLines"].as_u64().or(n["maxLines"].as_u64()) {
-                Some(lines) if lines > 1 => {
-                    css.lit("display", "-webkit-box");
-                    css.lit("-webkit-box-orient", "vertical");
-                    css.lit("-webkit-line-clamp", lines.to_string());
-                    css.lit("overflow", "hidden");
+            let lines = style["maxLines"]
+                .as_u64()
+                .or(n["maxLines"].as_u64())
+                .unwrap_or(1)
+                .max(1);
+            let hard_break = n["characters"]
+                .as_str()
+                .is_some_and(|text| text.contains(['\n', '\r', '\u{2028}', '\u{2029}']));
+            css.lit("overflow", "hidden");
+            if lines > 1 || hard_break {
+                css.lit("display", "-webkit-box");
+                css.lit("-webkit-box-orient", "vertical");
+                css.lit("-webkit-line-clamp", lines.to_string());
+                if lines == 1 {
+                    css.lit("white-space", "pre-wrap");
+                    // An explicit box height can leave the clamped lines
+                    // visible. Clip their paint without shrinking the box.
+                    css.lit("clip-path", "inset(0 0 max(0px, calc(100% - 1lh)) 0)");
                 }
-                _ => {
-                    css.lit("overflow", "hidden");
-                    css.lit("text-overflow", "ellipsis");
-                    css.lit("white-space", "pre");
-                }
+            } else {
+                css.lit("text-overflow", "ellipsis");
+                css.lit("white-space", "pre");
             }
         }
         let hug_height = matches!(resize, Some("WIDTH_AND_HEIGHT" | "HEIGHT"))
@@ -2570,11 +2688,55 @@ fn sizing(n: &Value, axis: &str, own: Option<&str>, parent: Option<&str>) -> Str
 mod tests {
     use super::*;
 
+    #[test]
+    fn one_line_truncation_keeps_hard_breaks_in_the_content() {
+        let tree = json!({
+            "id": "1:1", "type": "TEXT", "characters": "First\nSecond",
+            "absoluteBoundingBox": {"x": 0, "y": 0, "width": 80, "height": 32},
+            "layoutSizingHorizontal": "FIXED", "layoutSizingVertical": "FIXED",
+            "style": {"textTruncation": "ENDING", "maxLines": 1, "lineHeightPx": 16}
+        });
+        let vars = json!({"snapshot": {"state": "none"}, "variables": []});
+        let node = &build(
+            subtree(&tree),
+            &vars,
+            &json!({}),
+            &ExportOptions::default(),
+            true,
+            None,
+            None,
+        )["node"];
+        let css = &node["css"];
+        assert_eq!(node["content"]["text"], "First\nSecond");
+        assert_eq!(css["height"], "32px");
+        assert_eq!(css["line-height"], "16px");
+        assert_eq!(css["white-space"], "pre-wrap");
+        assert_eq!(css["-webkit-line-clamp"], "1");
+        assert_eq!(css["clip-path"], "inset(0 0 max(0px, calc(100% - 1lh)) 0)");
+        let hint = node["tailwind"].as_str().unwrap();
+        assert!(hint.contains("line-clamp-1"), "{hint}");
+        assert!(
+            hint.contains("[clip-path:inset(0_0_max(0px,_calc(100%_-_1lh))_0)]"),
+            "{hint}"
+        );
+    }
+
+    fn subtree(root: &Value) -> SpecTree<'_> {
+        SpecTree {
+            root,
+            inherited_modes: BTreeMap::new(),
+        }
+    }
+
     fn spec(tree: &Value) -> Value {
         let vars = json!({"snapshot": {"state": "none"}, "variables": []});
+        spec_with_vars(tree, &vars)
+    }
+
+    fn spec_with_vars(tree: &Value, vars: &Value) -> Value {
         build(
-            tree,
-            &vars,
+            subtree(tree),
+            vars,
             &json!({}),
             &ExportOptions::default(),
             false,
@@ -2670,7 +2832,7 @@ mod tests {
         let components = json!({"9:9": {"key": "MainKey"}});
         let run = |assets: &AssetIndex, components: &Value| {
             build(
-                &tree,
+                subtree(&tree),
                 &vars,
                 components,
                 &ExportOptions::default(),
@@ -2718,7 +2880,7 @@ mod tests {
             let tree = json!({"id": "1:1", "type": ty, "characters": "A", "fills": [paint],
                 "strokes": [paint], "strokeWeight": 2, "strokeAlign": "INSIDE"});
             let out = build(
-                &tree,
+                subtree(&tree),
                 &vars,
                 &json!({}),
                 &ExportOptions::default(),
@@ -2758,7 +2920,7 @@ mod tests {
                 "absoluteBoundingBox": {"x": 10, "y": 10, "width": 20, "height": 10}}]});
         let run = |tree: &Value| {
             build(
-                tree,
+                subtree(tree),
                 &unit_vars(),
                 &json!({}),
                 &ExportOptions::default(),
@@ -2802,7 +2964,9 @@ mod tests {
         };
         for (gap, id) in [(2, "V:1"), (4, "V:2")] {
             let out = build(
-                &json!({"id": "1:1", "type": "FRAME", "layoutMode": "HORIZONTAL", "itemSpacing": gap}),
+                subtree(
+                    &json!({"id": "1:1", "type": "FRAME", "layoutMode": "HORIZONTAL", "itemSpacing": gap}),
+                ),
                 &vars,
                 &json!({}),
                 &options,
@@ -2887,6 +3051,287 @@ mod tests {
         let out = spec(&tree);
         assert_eq!(out["node"]["values"]["fill"][0]["variable_id"], "V:3");
         assert_eq!(out["unsupported"], json!([]));
+    }
+
+    #[test]
+    fn omitted_stroke_weight_uses_one_and_keeps_binding_or_matches() {
+        let tree = json!({"id": "1:1", "name": "Box", "type": "RECTANGLE",
+            "absoluteBoundingBox": {"x": 0, "y": 0, "width": 10, "height": 10},
+            "strokes": [{"type": "SOLID", "color": {"r": 0, "g": 0, "b": 0}}],
+            "strokeAlign": "INSIDE",
+            "boundVariables": {"strokeWeight": {"type": "VARIABLE_ALIAS", "id": "V:weight"}},
+            "children": []});
+        let vars = json!({"snapshot": {"state": "current"}, "variables": [{
+            "variable_id": "V:weight", "name": "stroke/weight", "source": "imported",
+            "resolved_type": "FLOAT", "collection": "Stroke", "collection_id": "C:stroke",
+            "default_mode_id": "Value", "mode_names": {"Value": "Value"},
+            "scopes": ["STROKE_FLOAT"], "values_by_mode_id": {"Value": 1}
+        }]});
+        let spec = spec_with_vars(&tree, &vars);
+        assert_eq!(
+            spec["node"]["values"]["stroke_weight"],
+            json!({
+                "token": "stroke/weight", "variable_id": "V:weight", "css": "--stroke-weight", "raw": 1,
+                "bound_at": ["/boundVariables/strokeWeight"]
+            })
+        );
+        assert_eq!(spec["unsupported"], json!([]));
+        let mut unbound = tree.clone();
+        unbound.as_object_mut().unwrap().remove("boundVariables");
+        let spec = spec_with_vars(&unbound, &vars);
+        assert_eq!(
+            spec["node"]["values"]["stroke_weight"],
+            json!({"untokenized": true, "raw": 1,
+            "matches": [{"token": "stroke/weight", "variable_id": "V:weight", "css": "--stroke-weight"}]})
+        );
+        let mut explicit = tree.clone();
+        explicit["strokeWeight"] = json!(3);
+        assert_eq!(
+            spec_with_vars(&explicit, &vars)["node"]["values"]["stroke_weight"]["raw"],
+            3
+        );
+        let mut individual = unbound.clone();
+        individual["individualStrokeWeights"] =
+            json!({"top": 2, "right": 1, "bottom": 1, "left": 1});
+        let spec = spec_with_vars(&individual, &vars);
+        assert!(spec["node"]["values"].get("stroke_weight").is_none());
+        assert_eq!(
+            spec["unsupported"],
+            json!([{"id": "1:1", "reason": "individualStrokeWeights: stroke weight not specified"}])
+        );
+        unbound["strokes"][0]["visible"] = json!(false);
+        assert!(
+            spec_with_vars(&unbound, &vars)["node"]["values"]
+                .get("stroke_weight")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn matching_uses_collection_identity_when_display_names_repeat() {
+        let tree = json!({"id": "1:1", "name": "Card", "type": "FRAME", "layoutMode": "VERTICAL",
+            "itemSpacing": 8, "children": []});
+        let vars = json!({"snapshot": {"state": "current"}, "variables": [
+            {"variable_id": "V:theme", "name": "theme-gap", "source": "imported", "resolved_type": "FLOAT",
+                "collection": "Same", "collection_id": "C:theme", "default_mode_id": "Light", "scopes": ["GAP"],
+                "mode_names": {"Light": "Light", "Dark": "Dark"}, "values_by_mode_id": {"Light": 16, "Dark": 24}},
+            {"variable_id": "V:other", "name": "other-gap", "source": "imported", "resolved_type": "FLOAT",
+                "collection": "Same", "collection_id": "C:other", "default_mode_id": "Value", "scopes": ["GAP"],
+                "mode_names": {"Light": "Light", "Value": "Value"}, "values_by_mode_id": {"Light": 99, "Value": 8}}
+        ]});
+        let spec = spec_with_vars(&tree, &vars);
+        assert_eq!(spec["tokens_snapshot"]["theme"]["collection_id"], "C:theme");
+        assert_eq!(
+            spec["node"]["layout"]["gap"]["matches"],
+            json!([
+            {"token": "other-gap", "variable_id": "V:other", "css": "--other-gap"}])
+        );
+    }
+
+    #[test]
+    fn matching_uses_the_default_mode_id_when_mode_names_repeat() {
+        let mut tree = json!({"id": "1:1", "name": "Card", "type": "FRAME",
+            "layoutMode": "VERTICAL", "itemSpacing": 16, "children": []});
+        let vars = json!({"snapshot": {"state": "current"}, "variables": [{
+            "variable_id": "V:gap", "name": "gap", "source": "imported", "resolved_type": "FLOAT",
+            "collection": "Spacing", "collection_id": "C:spacing", "default_mode_id": "M:1",
+            "scopes": ["GAP"], "mode_names": {"M:1": "Value", "M:2": "Value"},
+            "values_by_mode_id": {"M:1": 16, "M:2": 32}}]});
+        let spec = spec_with_vars(&tree, &vars);
+        assert_eq!(
+            spec["node"]["layout"]["gap"]["matches"],
+            json!([
+            {"token": "gap", "variable_id": "V:gap", "css": "--gap"}])
+        );
+        tree["itemSpacing"] = json!(32);
+        let spec = spec_with_vars(&tree, &vars);
+        assert!(spec["node"]["layout"]["gap"].get("matches").is_none());
+    }
+
+    #[test]
+    fn alias_cycles_and_missing_targets_do_not_become_matches() {
+        let tree = json!({"id": "1:1", "name": "Card", "type": "FRAME",
+            "layoutMode": "VERTICAL", "itemSpacing": 16, "children": []});
+        let variable = |id: &str, value: Value| {
+            json!({"variable_id": id, "name": id, "source": "imported", "resolved_type": "FLOAT",
+                "collection": "Spacing", "collection_id": "C:spacing", "default_mode_id": "M:1",
+                "scopes": ["GAP"], "mode_names": {"M:1": "Value"}, "values_by_mode_id": {"M:1": value}})
+        };
+        let alias = |id: &str| json!({"type": "VARIABLE_ALIAS", "id": id});
+        let vars = json!({"snapshot": {"state": "current"}, "variables": [
+            variable("V:cycle-a", alias("V:cycle-b")),
+            variable("V:cycle-b", alias("V:cycle-a")),
+            variable("V:cycle-prefix", alias("V:cycle-a")),
+            variable("V:missing", alias("V:absent")),
+            variable("V:literal", json!(16))
+        ]});
+        let spec = spec_with_vars(&tree, &vars);
+        assert_eq!(
+            spec["node"]["layout"]["gap"]["matches"],
+            json!([{"token": "V:literal", "variable_id": "V:literal", "css": "--v-literal"}])
+        );
+    }
+
+    #[test]
+    fn rest_uniform_stroke_bindings_keep_the_actual_variable() {
+        let alias = json!({"type": "VARIABLE_ALIAS", "id": "V:weight"});
+        let tree = json!({"id": "1:1", "name": "Box", "type": "RECTANGLE",
+            "absoluteBoundingBox": {"x": 0, "y": 0, "width": 10, "height": 10},
+            "strokes": [{"type": "SOLID", "color": {"r": 0, "g": 0, "b": 0}}],
+            "strokeAlign": "INSIDE",
+            "strokeWeight": 1,
+            "boundVariables": {"individualStrokeWeights": {
+                "top": alias, "right": alias, "bottom": alias, "left": alias}},
+            "children": []});
+        let vars = json!({"snapshot": {"state": "current"}, "variables": [{
+            "variable_id": "V:weight", "name": "stroke/thin", "source": "imported",
+            "resolved_type": "FLOAT", "collection": "Stroke", "collection_id": "C:stroke",
+            "default_mode_id": "M:1", "mode_names": {"M:1": "Value"},
+            "scopes": ["STROKE_FLOAT"], "values_by_mode_id": {"M:1": 1}
+        }]});
+        for explicit_weight in [true, false] {
+            let mut node = tree.clone();
+            if !explicit_weight {
+                node.as_object_mut().unwrap().remove("strokeWeight");
+            }
+            let spec = spec_with_vars(&node, &vars);
+            assert_eq!(
+                spec["node"]["values"]["stroke_weight"],
+                json!({
+                    "raw": 1, "variable_id": "V:weight", "token": "stroke/thin", "css": "--stroke-thin",
+                    "bound_at": [
+                        "/boundVariables/individualStrokeWeights/bottom",
+                        "/boundVariables/individualStrokeWeights/left",
+                        "/boundVariables/individualStrokeWeights/right",
+                        "/boundVariables/individualStrokeWeights/top"
+                    ]
+                })
+            );
+            assert_eq!(spec["unsupported"], json!([]));
+        }
+
+        let mut partial = tree.clone();
+        partial["boundVariables"]["individualStrokeWeights"]
+            .as_object_mut()
+            .unwrap()
+            .remove("left");
+        let mut mixed = tree.clone();
+        mixed["boundVariables"]["individualStrokeWeights"]["left"]["id"] = json!("V:other");
+        let mut conflicting = tree;
+        conflicting["boundVariables"]["strokeWeight"] =
+            json!({"type": "VARIABLE_ALIAS", "id": "V:other"});
+        let partial_reason =
+            "individualStrokeWeights: mixed or partially bound sides: stroke weight not specified";
+        let conflicting_reason =
+            "strokeWeight: conflicting flat and nested bindings: stroke weight not specified";
+        for (node, reason) in [
+            (partial, partial_reason),
+            (mixed, partial_reason),
+            (conflicting, conflicting_reason),
+        ] {
+            let spec = spec_with_vars(&node, &vars);
+            assert!(
+                spec["node"]["values"].get("stroke_weight").is_none(),
+                "{spec}"
+            );
+            assert!(
+                spec["unsupported"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!({"id": "1:1", "reason": reason})),
+                "{spec}"
+            );
+        }
+    }
+
+    #[test]
+    fn rest_corner_bindings_keep_each_variable_and_report_mixed_corners() {
+        let corners = [
+            ("top_left", "RECTANGLE_TOP_LEFT_CORNER_RADIUS"),
+            ("top_right", "RECTANGLE_TOP_RIGHT_CORNER_RADIUS"),
+            ("bottom_right", "RECTANGLE_BOTTOM_RIGHT_CORNER_RADIUS"),
+            ("bottom_left", "RECTANGLE_BOTTOM_LEFT_CORNER_RADIUS"),
+        ];
+        let mut bindings = serde_json::Map::new();
+        let mut variables = Vec::new();
+        for (corner, rest) in corners {
+            let id = format!("V:{corner}");
+            bindings.insert(rest.into(), json!({"type": "VARIABLE_ALIAS", "id": id}));
+            variables.push(json!({
+                "variable_id": id, "name": format!("radius/{corner}"), "source": "imported",
+                "resolved_type": "FLOAT", "collection": "Radii", "collection_id": "C:radii",
+                "default_mode_id": "M:1", "mode_names": {"M:1": "Value"},
+                "scopes": ["CORNER_RADIUS"], "values_by_mode_id": {"M:1": 12}}));
+        }
+        let vars = json!({"snapshot": {"state": "current"}, "variables": variables});
+        let tree = json!({"id": "1:1", "type": "RECTANGLE", "name": "Box",
+            "absoluteBoundingBox": {"x": 0, "y": 0, "width": 24, "height": 24},
+            "rectangleCornerRadii": [12, 12, 12, 12],
+            "boundVariables": {"rectangleCornerRadii": bindings}, "children": []});
+        let spec = spec_with_vars(&tree, &vars);
+        for (corner, _) in corners {
+            let entry = &spec["node"]["values"]["radius"][corner];
+            assert_eq!(entry["variable_id"], format!("V:{corner}"));
+            assert_eq!(entry["raw"], 12);
+            assert!(entry["css"].is_string(), "{entry}");
+            assert!(entry.get("untokenized").is_none(), "{entry}");
+        }
+        assert_eq!(spec["unsupported"], json!([]));
+
+        // Nested bindings alone still establish radius presence; the REST
+        // default raw value is zero when both raw radius fields are absent.
+        let mut absent_raw = tree.clone();
+        absent_raw
+            .as_object_mut()
+            .unwrap()
+            .remove("rectangleCornerRadii");
+        let spec = spec_with_vars(&absent_raw, &vars);
+        assert_eq!(spec["node"]["values"]["radius"]["top_left"]["raw"], 0);
+        assert_eq!(
+            spec["node"]["values"]["radius"]["top_left"]["variable_id"],
+            "V:top_left"
+        );
+
+        let mut mixed = tree.clone();
+        mixed["boundVariables"]["rectangleCornerRadii"][corners[0].1] = json!([
+            {"type": "VARIABLE_ALIAS", "id": "V:top_left"},
+            {"type": "VARIABLE_ALIAS", "id": "V:other"}]);
+        let mut conflicting = tree.clone();
+        conflicting["boundVariables"]["topLeftRadius"] =
+            json!({"type": "VARIABLE_ALIAS", "id": "V:other"});
+        for (node, reason) in [
+            (
+                mixed,
+                "/boundVariables/rectangleCornerRadii/RECTANGLE_TOP_LEFT_CORNER_RADIUS: bound to several variables (mixed): not specified",
+            ),
+            (
+                conflicting,
+                "topLeftRadius: conflicting flat and nested bindings: radius not specified",
+            ),
+        ] {
+            let spec = spec_with_vars(&node, &vars);
+            assert!(spec["node"]["values"]["radius"].get("top_left").is_none());
+            assert_eq!(
+                spec["node"]["values"]["radius"]["top_right"]["variable_id"],
+                "V:top_right"
+            );
+            assert_eq!(
+                spec["unsupported"],
+                json!([{"id": "1:1", "reason": reason}])
+            );
+        }
+        let mut flat = tree;
+        let nested = flat["boundVariables"]
+            .as_object_mut()
+            .unwrap()
+            .remove("rectangleCornerRadii")
+            .unwrap();
+        flat["boundVariables"]["topLeftRadius"] = nested[corners[0].1].clone();
+        let spec = spec_with_vars(&flat, &vars);
+        assert_eq!(
+            spec["node"]["values"]["radius"]["top_left"]["variable_id"],
+            "V:top_left"
+        );
     }
 
     #[test]
@@ -3056,7 +3501,7 @@ mod tests {
                 "opacity": alias("V:2"), "itemSpacing": alias("V:2")},
             "children": []});
         let out = build(
-            &tree,
+            subtree(&tree),
             &unit_vars(),
             &json!({}),
             &ExportOptions::default(),
@@ -3083,7 +3528,7 @@ mod tests {
         let mut tree = tree;
         tree["boundVariables"]["opacity"] = alias("V:1");
         let out = build(
-            &tree,
+            subtree(&tree),
             &unit_vars(),
             &json!({}),
             &ExportOptions::default(),
@@ -3110,7 +3555,7 @@ mod tests {
                 "absoluteBoundingBox": {"x": 10, "y": 10, "width": 80, "height": 10},
                 "boundVariables": {"size": {"x": alias("V:3")}}}]});
         let out = build(
-            &tree,
+            subtree(&tree),
             &unit_vars(),
             &json!({}),
             &ExportOptions::default(),

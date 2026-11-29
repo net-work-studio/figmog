@@ -1816,6 +1816,31 @@ fn file_mismatch_note(msg: String, explicit_key: Option<&str>, url_key: Option<&
     }
 }
 
+struct ImageArgs {
+    ids: Vec<String>,
+    format: String,
+    scale: Option<f64>,
+    renders: bool,
+    policy: crate::images::RenderPolicy,
+}
+
+impl ImageArgs {
+    /// Shared by the owner and relay before either resolves a file.
+    fn parse(args: &Value) -> Result<Self, String> {
+        Ok(Self {
+            ids: dispatch::require_str_array(args, "ids")?,
+            format: dispatch::arg_str(args, "format")?.unwrap_or_else(|| "png".into()),
+            scale: dispatch::arg_f64(args, "scale")?,
+            renders: dispatch::arg_bool_opt(args, "renders")?.unwrap_or(true),
+            policy: crate::images::RenderPolicy {
+                reuse: dispatch::arg_bool_opt(args, "reuse")?.unwrap_or(false),
+                refresh: dispatch::arg_bool_opt(args, "refresh")?.unwrap_or(false),
+                ..Default::default()
+            },
+        })
+    }
+}
+
 /// Route one `tools/call`. `figmog_files`/`figmog_open` aren't per-file
 /// and are handled first; every other local tool's optional `file`
 /// argument is extracted (and stripped before tool-specific arg parsing)
@@ -1855,6 +1880,9 @@ fn handle_tool_call(
         // shared dispatcher against the selected published view below.
         dispatch::ReadCommand::from_tool_args(name, args)?;
     }
+    let image_args = (name == "figmog_images")
+        .then(|| ImageArgs::parse(args))
+        .transpose()?;
     if name == "figmog_files" {
         let read = manager.files_read();
         return offload.defer_read(cancel, ReadTask::Files(read));
@@ -1982,27 +2010,17 @@ fn handle_tool_call(
         {
             session.request_pull(false, interval);
         }
-        if name == "figmog_images" {
+        if let Some(images) = image_args {
             // Failed first mirrors share the data-read retry path above.
             // Once ready, the file's worker scans, fetches and caches;
             // the response is delivered when it finishes.
-            let ids = dispatch::require_str_array(args, "ids")?;
-            let format = dispatch::arg_str(args, "format")?;
-            let format = format.as_deref().unwrap_or("png");
-            let scale = dispatch::arg_f64(args, "scale")?;
-            let renders = dispatch::arg_bool_opt(args, "renders")?.unwrap_or(true);
-            let policy = crate::images::RenderPolicy {
-                reuse: dispatch::arg_bool_opt(args, "reuse")?.unwrap_or(false),
-                refresh: dispatch::arg_bool_opt(args, "refresh")?.unwrap_or(false),
-                ..Default::default()
-            };
             let (token, reply) = offload.reply();
             session.images(
-                &ids,
-                format,
-                scale,
-                renders,
-                policy,
+                &images.ids,
+                &images.format,
+                images.scale,
+                images.renders,
+                images.policy,
                 Box::new(move |result| {
                     let output =
                         result.map(|items| ToolOutput::Raw(crate::images::to_mcp_content(&items)));
@@ -2030,6 +2048,7 @@ fn handle_tool_call(
                 cancel,
                 ReadTask::Tool {
                     lease,
+                    file_key: session.key.clone(),
                     name: name.to_string(),
                     args: call_args,
                     explicit_key,
@@ -2353,7 +2372,7 @@ mod tests {
         crate::store::sync(&mut st, &std::collections::BTreeSet::new(), &flattened, 0);
 
         let result = st.rtx(|r| {
-            dispatch::dispatch_read_tool("figmog_status", &json!({}), "connected", &r, None)
+            dispatch::dispatch_read_tool("figmog_status", &json!({}), "connected", &r, None, None)
         });
         let value = result
             .expect("figmog_status is a recognized local tool")
@@ -2363,8 +2382,9 @@ mod tests {
         // A non-figmog_ name is simply not recognized by the local
         // dispatcher — proving the namespace rule routes it away from the
         // local path without needing a live upstream to demonstrate it.
-        let result =
-            st.rtx(|r| dispatch::dispatch_read_tool("get_code", &json!({}), "connected", &r, None));
+        let result = st.rtx(|r| {
+            dispatch::dispatch_read_tool("get_code", &json!({}), "connected", &r, None, None)
+        });
         assert!(result.is_none());
     }
 

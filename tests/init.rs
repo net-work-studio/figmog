@@ -158,7 +158,8 @@ fn path_with_bin() -> std::ffi::OsString {
 
 /// Start the server exactly as Claude Code would from `.mcp.json`: its
 /// command (looked up on [`path_with_bin`]) and args, in the project
-/// directory.
+/// directory. Use a synthetic credential for watched startup and keep
+/// API requests on loopback so the test can read the saved mirror offline.
 fn start_from_mcp_json(repo: &Path) -> Mcp {
     let config: Value =
         serde_json::from_str(&std::fs::read_to_string(repo.join(".mcp.json")).unwrap()).unwrap();
@@ -174,7 +175,11 @@ fn start_from_mcp_json(repo: &Path) -> Mcp {
         .args(&args)
         .current_dir(repo)
         .env("PATH", path_with_bin())
-        .env("FIGMA_TOKEN", "")
+        .env("FIGMA_TOKEN", "synthetic-init-token")
+        .env(
+            "FIGMOG_API_BASE",
+            format!("http://127.0.0.1:{}", closed_port()),
+        )
         .env("FIGMOG_OWNER_IDLE_MS", "300")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

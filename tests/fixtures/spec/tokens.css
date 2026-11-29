@@ -4,7 +4,7 @@
  * theme: collection "Theme": mode "Light" -> :root, mode "Dark" -> [data-theme="dark"]
  */
 
-:root {
+:where(:root) {
   --border-subtle: #e0e3e6;
   --color-brand: var(--ocean-500);
   --color-text-primary: var(--ink-900);
@@ -32,7 +32,7 @@
   --surface: var(--ink-900);
 }
 
-@theme {
+@theme reference {
   --color-brand: var(--ocean-500);
   --color-text-primary: var(--ink-900);
   --radius-md: 12px;

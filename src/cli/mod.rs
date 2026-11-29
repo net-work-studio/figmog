@@ -630,14 +630,7 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                 return write_json(&crate::deep_json::OwnedValue(result?));
             }
         } else if let Some(read) = read_command(&cli.cmd) {
-            // The file this read targets: what the socket call carries.
-            let target = with_current_file(read.to_tool_call().1, layout)?
-                .get("file")
-                .and_then(Value::as_str)
-                .and_then(parse_file_ref)
-                .or_else(|| crate::dispatch::infer_file_from_node_ref(&read.to_tool_call().1));
-            let (tool, tool_args) =
-                with_project_settings(read, Some(layout), target.as_deref())?.to_tool_call();
+            let (tool, tool_args) = with_project_settings(read, Some(layout))?.to_tool_call();
             let tool_args = with_current_file(tool_args, layout)?;
             if let Some(route) = route_for(root, layout, &tool_args, true)
                 && let Some(result) = socket::try_call(&route, tool, tool_args)
@@ -758,14 +751,15 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             let Some(read) = read_command(&other) else {
                 unreachable!("every non-read command is handled above")
             };
-            let read = with_project_settings(read, db.layout.as_ref(), db.key.as_deref())?;
+            let read = with_project_settings(read, db.layout.as_ref())?;
             // `open_store!`'s pipeline type contains fn items and can't be
             // named, so the store must be opened at this concrete call
             // site; the reader tuple itself is nameable (`RootReaders`), so
             // the query runs through the same `ReadCommand::execute` arm
             // every tool adapter uses (NWS-2902).
             let st = db.open_existing(|path| crate::open_store!(path))?;
-            let result = crate::deep_json::OwnedValue(st.rtx(|r| read.execute(&r))?);
+            let result =
+                crate::deep_json::OwnedValue(st.rtx(|r| read.execute(&r, db.key.as_deref()))?);
             drop(st);
             write_read(&other, &result, db.layout.as_ref())
         }
@@ -779,13 +773,11 @@ fn dispatch(cli: Cli) -> Result<(), String> {
 /// said otherwise; its `figmog.map.json`, when there is one, rides along
 /// as `map` (NWS-2949) — an invalid map fails the command — and its asset
 /// manifest (`[assets] manifest`), when there is one, as `assets`
-/// (NWS-2952), likewise, for the file `target` (its icons match by node id
-/// only when they were exported from that file). With `--db` (no
-/// project): the defaults, no hint, no map, no manifest.
+/// (NWS-2952). With `--db` (no project): the defaults, no hint, no map,
+/// no manifest.
 fn with_project_settings(
     read: ReadCommand,
     layout: Option<&Layout>,
-    target: Option<&str>,
 ) -> Result<ReadCommand, String> {
     Ok(match read {
         ReadCommand::Spec {
@@ -806,8 +798,7 @@ fn with_project_settings(
                 (None, Some(layout), Some(settings)) => crate::assets::AssetIndex::load(
                     &layout.project_root,
                     &settings.assets.manifest,
-                )?
-                .map(|index| index.for_file(target)),
+                )?,
                 _ => None,
             };
             ReadCommand::Spec {
@@ -1191,6 +1182,7 @@ fn resolve_db(cli: &Cli, layout: Option<Layout>) -> Result<Db, String> {
     // management semantics.
     let file = match &cli.cmd {
         Cmd::Pull { file: Some(f), .. } => Some(f.clone()),
+        Cmd::Assets { command } => command.requested_file()?,
         Cmd::Call { tool, args, .. } if is_per_file_local_tool(tool) => {
             let args = crate::deep_json::OwnedValue(call::parse_args(args.as_deref())?);
             requested_file(&args)?

@@ -1040,7 +1040,11 @@ connection keeps §6a's JSON-RPC errors and internal write tools. `attach`
 lists the relay's startup files: the owner opens each, queueing a first
 pull for a missing mirror when it watches (the old `figmog serve FILE...`
 startup); open failures come back in `attach_errors` and fail the relay's
-startup.
+startup. A watch-enabled owner rejects nonempty startup attachments without
+its own credentials before opening any sessions. Its response explains that
+credentials are read at owner startup and that it must be restarted after
+authentication changes. Empty attachment lists and `--no-watch` remain
+token-free.
 
 **Worktree context stays in the relay.** The owner has no default file and
 writes no `.figmog/current`. For every per-file local tool call with no
@@ -1136,7 +1140,12 @@ launch past 1 MiB), working directory the relay's project root. A thread
 reaps it, so it is never left a zombie. A launched owner that exits
 non-zero before becoming ready fails the relay with the log's tail; the
 relay waits at most 60 s for an owner (an old one's shutdown drain is
-bounded at 15 s).
+bounded at 15 s). Initial relays, CLI probes, and runtime reconnects use
+deadline-aware socket connection establishment. A full listener backlog,
+HELLO writes and reads (including partial frames or notifications), and
+retry waits all share the remaining overall budget; individual I/O calls
+cannot renew it. Runtime reconnects also remain cancellable at the relay's
+EOF deadline.
 
 **Cost of an idle restart.** The watch watermark is not persisted (§6
 "Watch watermarks"), so a restarted owner makes one reconciliation pull
@@ -1451,13 +1460,15 @@ under the root mode).
    <selector>, …` line per collection with more than one mode (sorted by
    collection, then mode), or ` * theme: none (every collection exports one
    mode)`;
-2. `:root { … }` — every exported variable's root-mode value;
+2. `:where(:root) { … }` — every exported variable's root-mode value, at
+   zero specificity so even a `:where(…)` mode selector can override it
+   on the document element;
 3. one block per other selector (sorted), with each variable of a
    collection mapped there in that mode;
 4. combined blocks `<own> <other>, <own><other>` (sorted; `<own>:is(<other>)`
    when `<other>` starts with a type selector) — see below;
-5. format `tailwind` only: `@theme { … }` and `@theme inline { … }` — the
-   Tailwind v4 theme (below). Empty blocks are omitted.
+5. format `tailwind` only: `@theme reference { … }` and `@theme inline { … }`
+   — the Tailwind v4 theme (below). Empty blocks are omitted.
 
 **Subtrees.** A custom property's `var()` resolves where the property is
 declared, so a variable declared only in `:root` that aliases one a mode
@@ -1524,8 +1535,9 @@ prefixed (`--surface` → `--color-surface`). Entries:
 - theme name = token name and the value is the same alias in every
   emitted mode ⇒ `@theme inline { --color-action-primary:
   var(--color-brand) }` (the utility uses the alias target directly);
-- otherwise ⇒ `@theme { --color-brand: <root value> }`: the utility reads
-  `var(--color-brand)`, which the unlayered mode blocks override.
+- otherwise ⇒ `@theme reference { --color-brand: <root value> }`. The
+  utility reads the token with its root value as a fallback. The emitted
+  selectors alone declare the custom property.
 
 A theme name that collides with another theme name or another token's
 name is an error naming both variables (format `tailwind` only).
@@ -1549,8 +1561,8 @@ line to stderr. Report entries are `{variable_id, name, reason}`, sorted.
 
 **Diff.** `tokens diff` compares the committed file (`--file`, else
 `[stack] tokens`) with a fresh rendering, as flat CSS: declarations are
-matched by block (selector, whitespace-collapsed, or `@theme`/`@theme
-inline`) and property name. It prints `{status, file, snapshot,
+matched by block (whitespace-collapsed selector or `@theme` at-rule)
+and property name. It prints `{status, file, snapshot,
 header_changed, added, removed, changed}` and exits 0: `status` is
 `up_to_date` (byte-identical), `out_of_date` or `missing` (no file: every
 declaration is `added`); `added`/`removed` entries are `{name, block,
@@ -2280,37 +2292,47 @@ When mirror and legacy roots coincide it is a no-op. Per key:
    directory and lock identities; if an older writer wins this transition,
    fail before copying or deleting anything.
 3. Remove any staging dir `<mirror root>/.<key>.migrating` left by an
-   interrupted run (safe: the migration lock excludes a live one), copy the old directory into it (regular files and
-   directories only, fsynced; the lock anchor is not copied), take a fresh
-   anchor and native writer lock on the staged `db/`, and write
-   `migrated-from` naming the source. Revalidate source and staged ownership
+   interrupted run (safe: the migration lock excludes a live one). Persist
+   a random source cookie outside `db`, then copy the old directory into
+   staging (regular files and directories only, fsynced; ownership anchors
+   and the source cookie are not copied). Take a fresh anchor and native
+   writer lock on the staged `db/`. Write a versioned `migrated-from` marker
+   containing the raw source-path bytes, directory device/inode, cookie,
+   and prepared retirement state. Revalidate source and staged ownership
    before publication.
 4. Atomically rename the staging dir to `<mirror root>/<key>`; the staged
    anchor and writer lock (still held) move with it, so the destination is
    owned the moment it appears.
 5. Atomically rename the old directory to its tombstone
    `.figmog/.<key>.deleting` beside it, retaining both locks. Revalidate the
-   renamed tombstone and remove it recursively, then the marker. Never revisit
-   the old source pathname: an older process may have created a new store
-   there after the rename. A tombstone is never opened as a store.
+   renamed tombstone, fsync the rename, and atomically persist retired state
+   in the destination before deleting any tombstone contents. Delete only
+   the proven original tombstone, keeping its source cookie until last, then
+   remove the marker and fsync the destination. Never revisit the old source
+   pathname after retirement: an older process may have created a new store
+   there. A tombstone is never opened as a database.
 
-A crash during 3 leaves the old store intact and active (the staging dir
-is ignored and redone on rerun). A crash after 4 leaves the marker, which
-the active-store rules report and a rerun finishes by doing 5 while holding
-both stores' anchors *and* native fjall writer locks (as in 2, so an older
-binary's serve on either store refuses it). The marker names the source
-checkout's old directory, and only a rerun from that checkout removes it:
-another worktree's own old mirror is an independent copy, so there the
-rerun refuses, naming the checkout that must finish — unless the recorded
-source is already gone, when it just removes the source's tombstone (if
-any) and the marker. A crash during 5's deletion leaves a half-deleted
-tombstone, which a rerun removes without opening it. An old directory an
-older binary's interrupted step 5 left half deleted in place is still
-protected by anchors and native writer locks without opening or recovering
-its contents. The same protection applies while removing stale staging
-directories and tombstones; missing lock files inside these partial private
-trees are created without initializing a database. A stray tombstone with no
-marker is removed by any rerun.
+A crash during 3 leaves the old store intact and active (staging is ignored
+and redone on rerun). A prepared marker after 4 permits retirement only when
+directory identity and cookie prove that the original is still at the source
+or tombstone. A source still at its original path must be resumed from its
+checkout. A different worktree's own legacy mirror remains independent.
+Both figmog anchors and native fjall locks remain required throughout cleanup.
+
+Once retired state is durable, recovery never opens or removes the old source
+path, even if it has been recreated. It can finish deleting a full or partial
+original tombstone while preserving that replacement. Missing or mismatched
+identity proof is refused without deleting the ambiguous tree; this includes
+the narrow interruption between removing the final cookie and its directory.
+The error directs the user to inspect and preserve copies before resolving
+the marker manually. Older pathname-only markers likewise refuse automatic
+cleanup when a source or tombstone survives; when both are absent, the marker
+can be removed safely.
+
+Cleanup of unmarked staging directories and stray tombstones retains the
+existing anchor/native-lock protection without opening torn database contents.
+Missing lock files inside those partial private trees are created without
+initializing a database.
 
 **`figmog init` (NWS-2946).** One non-interactive command from a React
 + Tailwind repository to a working mirror and MCP registration
@@ -2360,7 +2382,10 @@ It does not take `--db`. Steps, in order, each idempotent:
    (then replaced); every other key is preserved. The file is rewritten
    (sorted keys, two-space indent, trailing newline) only when the entry
    changes. Invalid JSON or a non-object is an error, never overwritten.
-   v1 registers Claude Code only and never runs `claude`.
+   v1 registers Claude Code only and never runs `claude`. The registered
+   watched server requires credentials when it attaches the default file,
+   including after an offline pull. Use `serve --no-watch` to serve a
+   saved mirror without credentials.
 7. `AGENTS.md`: figmog's block — how to read the design (MCP tools, CLI),
    the stack and token file from the settings, the v1 verify contract,
    what never to commit — between `<!-- figmog:begin (managed by `figmog
@@ -2451,7 +2476,7 @@ figmog.toml's `[tokens]`/`[tokens.modes]`). The Tailwind class hint
 override it. The Figma → code component map (§18) is the optional `map`
 argument: the content of `figmog.map.json`, validated exactly like the
 file. The asset manifest (§19) is the optional `assets` argument: the
-manifest's content (or its normalized `{version, icons: [{node_id, key,
+manifest's content (or its normalized `{version, icons: [{file, node_id, key,
 component, path, svg}], images: [{image_ref, path, url}]}` form),
 validated strictly (node ids, imageRefs, component names, project-relative
 paths, root-relative URLs). `figmog spec` in a project and the stdio relay
@@ -2462,6 +2487,8 @@ none; when it is invalid, the call fails naming the file and JSON path);
 with `--db`, `figmog call`, or an MCP client of an in-process serve, an
 omitted `tokens` is the default mapping, an omitted `tailwind` is off and
 an omitted `map` or `assets` is none.
+For any supplied manifest, an icon's node ID is matched within the file
+the call resolved to. Component keys can match across files.
 
 **Output.** One JSON object, every key sorted (`serde_json` without
 `preserve_order`); byte-identical across runs for the same mirror:
@@ -2475,12 +2502,12 @@ an omitted `map` or `assets` is none.
 }
 ```
 
-`tokens_snapshot` is the §9 snapshot summary the names refer to, plus the
-theme the token export picks (`{collection, light_mode, dark_mode}` or
-null) and `css_unavailable`: null, or the token export's error (no
-`current` snapshot, a name collision, an ambiguous theme), in which case
-every `css` name is null and bound values are written raw in the CSS.
-The theme summary includes collection and mode IDs as well as their display names.
+`tokens_snapshot` is the §9 snapshot summary plus the selected theme
+(`{collection, collection_id, light_mode, light_mode_id, dark_mode,
+dark_mode_id}` or null) and `css_unavailable`. A CSS export error sets
+`css_unavailable` and leaves token CSS names null. Bound CSS declarations
+use raw values where supported. When mode selection succeeds, value
+matching still uses the selected root modes even if CSS rendering fails.
 
 ### Two layers
 
@@ -2496,16 +2523,16 @@ A spec node is
 with `children` in child-index order. A hidden layer (`visible: false`)
 keeps only `{id, name, type, design?}`.
 
-- **`design`** is the recorded layout, copied verbatim (never
-  normalized): `layoutMode`, `layoutWrap`, `layoutPositioning`,
+- **`design`** copies the recorded layout and variable mode overrides
+  verbatim. Fields include `layoutMode`, `layoutWrap`, `layoutPositioning`,
   `layoutAlign`, `layoutGrow`, `layoutSizingHorizontal`/`Vertical`,
   `primaryAxisSizingMode`, `counterAxisSizingMode`,
   `primaryAxisAlignItems`, `counterAxisAlignItems`,
   `counterAxisAlignContent`, `itemSpacing`, `counterAxisSpacing`,
   `itemReverseZIndex`, `strokesIncludedInLayout`, `padding*`,
   `min/maxWidth`, `min/maxHeight`, `constraints`, `clipsContent`,
-  `rotation`, `absoluteBoundingBox`, `textAutoResize`, the twelve `grid*`
-  fields, and for TEXT `style: {textAutoResize, textTruncation, maxLines,
+  `rotation`, `absoluteBoundingBox`, `explicitVariableModes`, `textAutoResize`,
+  the twelve `grid*` fields, and for TEXT `style: {textAutoResize, textTruncation, maxLines,
   textAlignHorizontal, textAlignVertical}` — whichever the node has.
 - **figmog's interpretation** is everything else: `layout` and `values`
   (value entries, below), `content`, `instance`, and `css` — a
@@ -2684,7 +2711,7 @@ Per node, from the parent's layout and its own:
 | opacity | `opacity` |
 | typography | `font-family` (quoted), `font-size`, `font-weight`, `line-height` (`normal` for auto), `letter-spacing`, `font-style: italic`, `text-align`, `text-transform` / `font-variant-caps`, `text-decoration-line` |
 | text | `white-space: pre-wrap` (Figma keeps newlines and runs of spaces); `textAutoResize: WIDTH_AND_HEIGHT` → `pre`; `HEIGHT` and `NONE` follow from the sizing |
-| `textTruncation: ENDING` | one line: `overflow: hidden; text-overflow: ellipsis; white-space: pre`; `maxLines` > 1: `-webkit-line-clamp` |
+| `textTruncation: ENDING` | One line without a hard break uses `overflow: hidden; text-overflow: ellipsis; white-space: pre`. One line with a hard break uses `-webkit-line-clamp: 1` and clips paint below the first line while preserving the box height. A larger `maxLines` uses `-webkit-line-clamp`. |
 | padding or border | `box-sizing: border-box` (Figma sizes include both) |
 
 Lengths are `px` with at most three decimals; a bound value with a CSS
@@ -2695,14 +2722,23 @@ name is its `var()` — matched to the unit the token export writes it in
 can't take (a `%` token as a gap, a px token as a font weight) is listed
 and left out.
 
+The nearest `explicitVariableModes` entry for each collection pins that
+mode for the node and its descendants, including when the pin is above
+the requested subtree. Spec reports a pin when a bound declaration
+depends on its collection directly or through aliases and omits that
+declaration from CSS and Tailwind. The binding and its recorded value
+stay in the spec.
+
 **Tailwind hint** (`tailwind`). One class per declaration, ordered by
 property group (position, layout, size, paint, text): keyword utilities
 (`flex`, `flex-col`, `items-center`, `self-stretch`, `shrink-0`,
 `flex-1`, `absolute`, `overflow-hidden`, `line-clamp-2`, …); a value bound
 to a token with a Tailwind theme name in the right namespace becomes that
 theme utility (`--color-surface` → `bg-surface`, `--spacing-4` →
-`gap-4`, `p-4`, `--radius-md` → `rounded-md`); any other bound value the
-arbitrary property `[font-size:var(--font-size-title)]`; an unbound value
+`gap-4`, `p-4`, `--radius-md` → `rounded-md`). A reserved utility name
+uses an arbitrary property (`--color-current` →
+`[background-color:var(--color-current)]`), as does any other bound value
+without a matching theme utility. An unbound value uses
 an arbitrary value (`gap-[8px]`, `bg-[#1a1a1f]`) — never a theme utility.
 Arbitrary values preserve CSS string delimiters and escapes. Literal
 underscores are escaped before spaces become underscores, so a font such
@@ -2979,6 +3015,10 @@ sanitizer), `src/cli/assets.rs` (reads, fetches and writes).
 [--partial]` exports, into the folders figmog.toml's `[assets]` names
 (§16):
 
+Figma node URLs in `--icons` and `--images` select the source mirror.
+All URLs must name the same file. Bare IDs use that mirror, or the
+project default when no URL selects a file.
+
 - **Icons.** Each `--icons` root yields icons: a component set → each
   visible variant; a page, section, frame or group holding components →
   each visible component set's variants and standalone component at any
@@ -3004,8 +3044,8 @@ sanitizer), `src/cli/assets.rs` (reads, fetches and writes).
   version (a re-export after unrelated edits is byte-identical). `url` is
   the root-relative URL when the images folder is `public` or under
   `public/` (the Vite / Next.js static folder), else null. URL path
-  segments are percent-encoded; filesystem paths keep their original
-  spelling. `sources`
+  segments are normalized and percent-encoded. Filesystem paths keep
+  their original spelling. `sources`
   records the file and the roots, so a plain `figmog assets export`
   repeats the last export — and refuses when the project's file is no
   longer the recorded one (the roots are that file's node ids; pass
@@ -3032,15 +3072,17 @@ data); node ids reach a comment only after a strict character check
 names are the validated component name or the content hash (SHA-256 via
 `ring`, already compiled in through rustls). Every write target is
 checked before anything is written. Path comparisons normalize relative
-components, including `.`. The manifest must not sit inside an output
-directory or occupy one of its ancestors. The complete planned output
-graph rejects duplicate destinations and file/directory conflicts before
-any write, including with `--force`. Every target must stay inside the
-project. Symlinks anywhere below the project root are refused, including
-with `--force`. An existing target must be a regular file. Directory
-spellings must match the names on disk; case aliases produce an error
-that names the existing spelling. Missing directories are created one at a
-time, each checked (never `create_dir_all` through a link). Each file is
+components, including `.`, and compare their lowercase spellings. The
+manifest must not sit inside an output directory or occupy one of its
+ancestors. The complete planned output graph rejects duplicate
+destinations, file/directory conflicts, and differently spelled shared
+directories before any write, including with `--force`. Every target
+must stay inside the project. Symlinks anywhere below the project root
+are refused, including with `--force`. An existing target must be a
+regular file. Directory spellings must match the names on disk. Case
+aliases produce an error that names the existing spelling. Missing
+directories are created one at a time, each checked (never
+`create_dir_all` through a link). Each file is
 written atomically: a new temporary file in the same directory (created
 exclusively, `O_NOFOLLOW`), then renamed over the target. A target that
 exists only under another case (a renamed icon on a case-insensitive
@@ -3052,10 +3094,11 @@ by \`figmog assets export\`…`, `<!-- … -->` for SVG, a leading
 content-hash name says — or with `--force`. One refusal and nothing is
 written. A file whose bytes are already right is not rewritten, so
 re-exporting an unchanged file changes no files (not even mtimes).
-The stale inventory includes barrels inferred from previous icon paths
-and languages. Abandoned barrels are reported, including an images-only
-export's old barrel; stale files are never deleted automatically. On a
-case-sensitive filesystem, an old case-only spelling is reported too.
+The manifest is published after the assets it references have been written.
+The stale inventory compares normalized destinations and includes barrels
+inferred from previous icon paths and languages. It reports abandoned
+barrels, including an images-only export's old barrel, and old case-only
+spellings on case-sensitive filesystems. Cleanup is manual.
 
 **SVG sanitizing** (`src/svg.rs`, no XML dependency): a strict,
 non-validating reader — elements, quoted attributes, text, CDATA,

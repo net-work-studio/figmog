@@ -676,26 +676,13 @@ impl Relay {
             }
             // ... and names exported assets from the project's asset
             // manifest (NWS-2952), unless the agent passed `assets`.
-            // For the file this call targets, resolved as below: its icons
-            // match by node id only when exported from that file.
             if params["arguments"].get("assets").is_none_or(Value::is_null)
                 && let Some(assets) = crate::assets::AssetIndex::load(
                     &self.layout.project_root,
                     &settings.assets.manifest,
                 )?
             {
-                let args = &params["arguments"];
-                let target = match args.get("file") {
-                    Some(Value::String(file)) => parse_file_ref(file),
-                    _ => crate::dispatch::infer_file_from_node_ref(args).or_else(|| {
-                        self.default_key.clone().or_else(|| {
-                            (self.referenced.len() == 1)
-                                .then(|| self.referenced.iter().next().cloned())
-                                .flatten()
-                        })
-                    }),
-                };
-                params["arguments"]["assets"] = assets.for_file(target.as_deref()).to_json();
+                params["arguments"]["assets"] = assets.to_json();
             }
         }
         let args = &frame["params"]["arguments"];
@@ -725,9 +712,7 @@ impl Relay {
             return Ok(());
         }
         if name == "figmog_images" {
-            crate::dispatch::require_str_array(args, "ids")?;
-            crate::dispatch::arg_str(args, "format")?;
-            crate::dispatch::arg_f64(args, "scale")?;
+            super::ImageArgs::parse(args)?;
         }
         let explicit = crate::dispatch::arg_str(args, "file")?;
         if let Some(file) = explicit {

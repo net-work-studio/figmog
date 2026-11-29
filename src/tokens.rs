@@ -370,12 +370,41 @@ struct Token {
     col: String,
     /// Selector (`:root` for the root mode) → value.
     vals: BTreeMap<String, Val>,
+    /// A unit ambiguity report, if this token survives alias validation.
+    unitless: Option<String>,
 }
 
 /// Render `vars` (`{snapshot, variables}`, as `figmog vars --snapshot`
 /// returns it) to CSS. Errors: no current snapshot, an invalid or
 /// ambiguous mode mapping, a name collision.
 pub fn export_css(vars: &Value, opts: &ExportOptions) -> Result<Export, String> {
+    render_css(&prepare_export(vars, opts)?)
+}
+
+/// A validated snapshot with the mode selection used by both CSS rendering
+/// and spec value matching.
+pub(crate) struct PreparedExport<'a> {
+    snapshot: &'a Value,
+    all: BTreeMap<String, Var<'a>>,
+    report: BTreeSet<ReportEntry>,
+    cols: BTreeMap<String, ColModes>,
+    format: Format,
+    pub(crate) theme: Option<Theme>,
+}
+
+impl PreparedExport<'_> {
+    pub(crate) fn root_modes(&self) -> BTreeMap<String, String> {
+        self.cols
+            .iter()
+            .map(|(key, c)| (key.clone(), c.root.clone()))
+            .collect()
+    }
+}
+
+pub(crate) fn prepare_export<'a>(
+    vars: &'a Value,
+    opts: &ExportOptions,
+) -> Result<PreparedExport<'a>, String> {
     let snapshot = &vars["snapshot"];
     let state = snapshot["state"].as_str().unwrap_or("none");
     if state != "current" {
@@ -439,6 +468,44 @@ pub fn export_css(vars: &Value, opts: &ExportOptions) -> Result<Export, String> 
     }
 
     let cols = resolve_modes(&all, opts)?;
+    let mut dark = cols.values().filter_map(|c| {
+        let (mode, _) = c
+            .sels
+            .iter()
+            .find(|(_, selector)| *selector == DARK_SELECTOR)?;
+        Some((c, mode))
+    });
+    let theme = match (dark.next(), dark.next()) {
+        (Some((c, mode)), None) => Some(Theme {
+            collection: c.name.clone(),
+            collection_id: c.id.clone(),
+            light_mode_id: c.root.clone(),
+            dark_mode_id: mode.clone(),
+            light_mode: c.label(&c.root).to_string(),
+            dark_mode: c.label(mode).to_string(),
+        }),
+        _ => None,
+    };
+    Ok(PreparedExport {
+        snapshot,
+        all,
+        report,
+        cols,
+        format: opts.format,
+        theme,
+    })
+}
+
+pub(crate) fn render_css(prepared: &PreparedExport<'_>) -> Result<Export, String> {
+    let PreparedExport {
+        snapshot,
+        all,
+        report,
+        cols,
+        format,
+        theme,
+    } = prepared;
+    let mut report = report.clone();
 
     // First pass: type, name and per-mode values.
     let mut tokens: BTreeMap<String, Token> = BTreeMap::new();
@@ -503,9 +570,6 @@ pub fn export_css(vars: &Value, opts: &ExportOptions) -> Result<Export, String> 
             report.insert(entry(&v.id, &v.name, &why));
             continue;
         }
-        if let Some(why) = unitless {
-            report.insert(entry(&v.id, &v.name, &why));
-        }
         tokens.insert(
             v.id.clone(),
             Token {
@@ -513,6 +577,7 @@ pub fn export_css(vars: &Value, opts: &ExportOptions) -> Result<Export, String> 
                 kind,
                 col: v.collection_key.clone(),
                 vals,
+                unitless,
             },
         );
     }
@@ -541,7 +606,7 @@ pub fn export_css(vars: &Value, opts: &ExportOptions) -> Result<Export, String> 
     // Alias cycles, in any combination of modes: CSS would make every
     // variable on one invalid, so they are skipped (their aliases drop
     // below).
-    for (id, why) in alias_cycles(&tokens, &cols) {
+    for (id, why) in alias_cycles(&tokens, cols) {
         tokens.remove(&id);
         report.insert(entry(&id, &name_of(&id), &why));
     }
@@ -587,32 +652,25 @@ pub fn export_css(vars: &Value, opts: &ExportOptions) -> Result<Export, String> 
         tokens.remove(&id);
         report.insert(entry(&id, &name_of(&id), &why));
     }
-    // Drop aliases to variables that aren't exported, until none remain
-    // (an alias chain to a skipped variable drops as a whole).
-    loop {
-        let dangling: Vec<(String, String)> = tokens
-            .iter()
-            .filter_map(|(id, t)| {
-                t.vals.values().find_map(|val| match val.target() {
-                    Some(target) if !tokens.contains_key(target) => {
-                        Some((id.clone(), target.to_string()))
-                    }
-                    _ => None,
-                })
-            })
-            .collect();
-        if dangling.is_empty() {
-            break;
-        }
-        for (id, target) in dangling {
-            tokens.remove(&id);
+    let dangling: Vec<_> = unavailable_aliases(&tokens)
+        .into_iter()
+        .map(|(id, target)| {
             report.insert(entry(
-                &id,
-                &name_of(&id),
+                id,
+                &name_of(id),
                 &format!("aliases {target}, which is not exported: skipped"),
             ));
-        }
+            id.to_string()
+        })
+        .collect();
+    for id in dangling {
+        tokens.remove(&id);
     }
+    report.extend(
+        tokens
+            .iter()
+            .filter_map(|(id, token)| Some(entry(id, &name_of(id), token.unitless.as_deref()?))),
+    );
 
     // Collisions: custom property names first, then theme names against
     // every name already in use. Identity is the variable id within its
@@ -644,9 +702,9 @@ pub fn export_css(vars: &Value, opts: &ExportOptions) -> Result<Export, String> 
         .map(|(id, t)| (t.name.clone(), id.clone()))
         .collect();
     let mut theme_by_id: BTreeMap<String, String> = BTreeMap::new();
-    let mut theme_plain: BTreeMap<String, String> = BTreeMap::new();
+    let mut theme_reference: BTreeMap<String, String> = BTreeMap::new();
     let mut theme_inline: BTreeMap<String, String> = BTreeMap::new();
-    if opts.format == Format::Tailwind {
+    if *format == Format::Tailwind {
         let mut theme_names: BTreeMap<String, &str> = BTreeMap::new();
         for (id, t) in &tokens {
             let Some(prefix) = t.kind.namespace() else {
@@ -681,7 +739,10 @@ pub fn export_css(vars: &Value, opts: &ExportOptions) -> Result<Export, String> 
             } else if same_alias {
                 theme_inline.insert(theme_name, ref_of(root));
             } else {
-                theme_plain.insert(theme_name, ref_of(root));
+                // The token declarations below own this custom property.
+                // A normal @theme would also emit a higher-specificity
+                // Tailwind :root rule that could override a mode on html.
+                theme_reference.insert(theme_name, ref_of(root));
             }
         }
     }
@@ -799,36 +860,17 @@ pub fn export_css(vars: &Value, opts: &ExportOptions) -> Result<Export, String> 
         css.push_str(" * theme: none (every collection exports one mode)\n");
     }
     css.push_str(" */\n");
-    block(&mut css, ROOT, &root);
+    // Zero specificity lets any matching mode override defaults on the root.
+    block(&mut css, ":where(:root)", &root);
     for (selector, decls) in &blocks {
         block(&mut css, selector, decls);
     }
     for ((own, other), decls) in &combined {
         block(&mut css, &combined_selector(own, other), decls);
     }
-    block(&mut css, "@theme", &theme_plain);
+    block(&mut css, "@theme reference", &theme_reference);
     block(&mut css, "@theme inline", &theme_inline);
 
-    let dark: Vec<&ColModes> = by_name_cols
-        .iter()
-        .copied()
-        .filter(|c| c.sels.values().any(|s| s == DARK_SELECTOR))
-        .collect();
-    let theme = match dark.as_slice() {
-        [c] => c
-            .sels
-            .iter()
-            .find(|(_, s)| *s == DARK_SELECTOR)
-            .map(|(m, _)| Theme {
-                collection: c.name.clone(),
-                collection_id: c.id.clone(),
-                light_mode_id: c.root.clone(),
-                dark_mode_id: m.clone(),
-                light_mode: c.labels.get(&c.root).unwrap_or(&c.root).clone(),
-                dark_mode: c.labels.get(m).unwrap_or(m).clone(),
-            }),
-        _ => None,
-    };
     let mut modes = Vec::new();
     for c in &by_name_cols {
         modes.push(ModeMapping {
@@ -861,14 +903,11 @@ pub fn export_css(vars: &Value, opts: &ExportOptions) -> Result<Export, String> 
     }
     Ok(Export {
         css,
-        format: opts.format,
+        format: *format,
         tokens: tokens.len(),
-        theme,
+        theme: theme.clone(),
         modes,
-        root_modes: cols
-            .iter()
-            .map(|(key, c)| (key.clone(), c.root.clone()))
-            .collect(),
+        root_modes: prepared.root_modes(),
         report: report.into_iter().collect(),
         theme_names: theme_by_id,
         units: tokens
@@ -882,6 +921,43 @@ pub fn export_css(vars: &Value, opts: &ExportOptions) -> Result<Export, String> 
             .collect(),
         ids,
     })
+}
+
+/// Propagate unavailable targets through every mode, visiting dependents
+/// in waves to preserve the first failing edge in selector order.
+fn unavailable_aliases(tokens: &BTreeMap<String, Token>) -> BTreeMap<&str, &str> {
+    let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut unavailable = BTreeSet::new();
+    for (id, token) in tokens {
+        for target in token.vals.values().filter_map(Val::target) {
+            dependents.entry(target).or_default().push(id);
+            if !tokens.contains_key(target) {
+                unavailable.insert(target);
+            }
+        }
+    }
+    let mut skipped = BTreeMap::new();
+    while !unavailable.is_empty() {
+        let mut next = BTreeSet::new();
+        for id in unavailable
+            .iter()
+            .flat_map(|target| dependents.remove(target).into_iter().flatten())
+        {
+            if skipped.contains_key(id) {
+                continue;
+            }
+            let target = tokens[id]
+                .vals
+                .values()
+                .filter_map(Val::target)
+                .find(|target| unavailable.contains(target))
+                .expect("dependent references an unavailable target");
+            skipped.insert(id, target);
+            next.insert(id);
+        }
+        unavailable = next;
+    }
+    skipped
 }
 
 fn entry(id: &str, name: &str, reason: &str) -> ReportEntry {
@@ -1247,11 +1323,12 @@ fn alias_cycles(
         })
         .collect();
     let mut out = BTreeMap::new();
-    for comp in strongly_connected(&adj) {
-        if comp.len() == 1 && !adj[comp[0]].contains(&comp[0]) {
+    let mut visits = vec![AliasVisit::Finished; ids.len()];
+    for mut members in strongly_connected(&adj) {
+        if members.len() == 1 && !adj[members[0]].contains(&members[0]) {
             continue;
         }
-        let members: BTreeSet<usize> = comp.into_iter().collect();
+        members.sort_unstable();
         let col_keys: Vec<&str> = members
             .iter()
             .map(|&i| tokens[ids[i]].col.as_str())
@@ -1278,7 +1355,6 @@ fn alias_cycles(
                     .get(ctx[t.col.as_str()])?
                     .target()
                     .and_then(|x| index.get(x).copied())
-                    .filter(|j| members.contains(j))
             };
             let modes_text = || {
                 col_keys
@@ -1290,45 +1366,26 @@ fn alias_cycles(
                     .collect::<Vec<_>>()
                     .join(", ")
             };
-            let mut on_cycle: BTreeSet<usize> = BTreeSet::new();
-            for &start in &members {
-                let mut path = vec![start];
-                while let Some(j) = next(path[path.len() - 1]) {
-                    if let Some(pos) = path.iter().position(|&p| p == j) {
-                        let cycle = &path[pos..];
-                        if cycle.iter().all(|c| !on_cycle.contains(c)) {
-                            let first = cycle
-                                .iter()
-                                .enumerate()
-                                .min_by_key(|(_, c)| **c)
-                                .map_or(0, |(k, _)| k);
-                            let mut names: Vec<&str> = cycle[first..]
-                                .iter()
-                                .chain(&cycle[..first])
-                                .map(|&c| tokens[ids[c]].name.as_str())
-                                .collect();
-                            names.push(names[0]);
-                            let text = names.join(" -> ");
-                            for &c in cycle {
-                                on_cycle.insert(c);
-                                found
-                                    .entry(c)
-                                    .or_insert_with(|| (text.clone(), modes_text(), 0));
-                            }
-                        }
-                        break;
-                    }
-                    if path.len() > members.len() {
-                        break;
-                    }
-                    path.push(j);
+            walk_alias_cycles(&members, &mut visits, next, |cycle| {
+                let first = cycle
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, c)| **c)
+                    .map_or(0, |(k, _)| k);
+                let mut names: Vec<&str> = cycle[first..]
+                    .iter()
+                    .chain(&cycle[..first])
+                    .map(|&c| tokens[ids[c]].name.as_str())
+                    .collect();
+                names.push(names[0]);
+                let text = names.join(" -> ");
+                for &c in cycle {
+                    found
+                        .entry(c)
+                        .and_modify(|entry| entry.2 += 1)
+                        .or_insert_with(|| (text.clone(), modes_text(), 1));
                 }
-            }
-            for c in on_cycle {
-                if let Some(f) = found.get_mut(&c) {
-                    f.2 += 1;
-                }
-            }
+            });
         }
         for (i, (cycle, modes, count)) in found {
             let reason = if count == total {
@@ -1340,6 +1397,49 @@ fn alias_cycles(
         }
     }
     out
+}
+
+#[derive(Clone, Copy)]
+enum AliasVisit {
+    Unseen,
+    Visiting(usize),
+    Finished,
+}
+
+/// In a single mode context a token has at most one outgoing edge. Reuse
+/// finished paths and use the visiting state as the position in the current
+/// path. Tokens outside this component stay finished, so edges to them stop.
+fn walk_alias_cycles(
+    members: &[usize],
+    visits: &mut [AliasVisit],
+    mut next: impl FnMut(usize) -> Option<usize>,
+    mut record: impl FnMut(&[usize]),
+) {
+    for &i in members {
+        visits[i] = AliasVisit::Unseen;
+    }
+    let mut path = Vec::new();
+    for &start in members {
+        let mut i = start;
+        loop {
+            match visits[i] {
+                AliasVisit::Finished => break,
+                AliasVisit::Visiting(pos) => {
+                    record(&path[pos..]);
+                    break;
+                }
+                AliasVisit::Unseen => {
+                    visits[i] = AliasVisit::Visiting(path.len());
+                    path.push(i);
+                }
+            }
+            let Some(target) = next(i) else { break };
+            i = target;
+        }
+        for i in path.drain(..) {
+            visits[i] = AliasVisit::Finished;
+        }
+    }
 }
 
 /// Tarjan's strongly connected components, iteratively (no recursion, so
@@ -2108,7 +2208,8 @@ mod tests {
         )
         .unwrap();
         assert!(
-            out.css.contains(":root {\n  --a: 2px;\n  --b: 1px;\n}"),
+            out.css
+                .contains(":where(:root) {\n  --a: 2px;\n  --b: 1px;\n}"),
             "{}",
             out.css
         );
@@ -2131,6 +2232,35 @@ mod tests {
             let err = export_css(&v, &modes(&pairs)).unwrap_err();
             assert!(err.contains(needle), "{needle}: {err}");
         }
+    }
+
+    #[test]
+    fn zero_specificity_modes_follow_the_root_defaults() {
+        let vars = snap(vec![in_collection(
+            row(
+                "V:1",
+                "color/brand",
+                "COLOR",
+                json!({"Light": {"r": 1, "g": 0, "b": 0}, "Dark": {"r": 0, "g": 0, "b": 1}}),
+                json!([]),
+                None,
+            ),
+            "Theme",
+            "Light",
+        )]);
+        let options = modes(&[("Theme/Dark", r#":where([data-theme="dark"])"#)]);
+        let css = export_css(&vars, &options).unwrap().css;
+        let defaults = css
+            .find(":where(:root) {\n  --color-brand: #ff0000;")
+            .unwrap();
+        let dark = css
+            .find(":where([data-theme=\"dark\"]) {\n  --color-brand: #0000ff;")
+            .unwrap();
+        assert!(defaults < dark, "{css}");
+        assert!(
+            css.contains("@theme reference {\n  --color-brand: #ff0000;"),
+            "{css}"
+        );
     }
 
     #[test]
@@ -2163,7 +2293,7 @@ mod tests {
             ),
         ]);
         let out = export_css(&v, &ExportOptions::default()).unwrap();
-        let expected = "\n:root {\n  --space-card: 24px;\n  --space-section: var(--space-card);\n}\n\
+        let expected = "\n:where(:root) {\n  --space-card: 24px;\n  --space-section: var(--space-card);\n}\n\
              \n[data-density=\"compact\"] {\n  --space-card: 12px;\n  --space-section: var(--space-card);\n}\n\
              \n[data-theme=\"dark\"] {\n  --space-section: 32px;\n}\n\
              \n:is([data-theme=\"dark\"]) :is([data-density=\"compact\"]), :is([data-theme=\"dark\"]):is([data-density=\"compact\"]) {\n  --space-section: 32px;\n}\n";
@@ -2261,7 +2391,8 @@ mod tests {
             ])
         );
         assert!(
-            out.css.contains(":root {\n  --a: 2px;\n  --b: 4px;\n}"),
+            out.css
+                .contains(":where(:root) {\n  --a: 2px;\n  --b: 4px;\n}"),
             "{}",
             out.css
         );
@@ -2624,6 +2755,60 @@ mod tests {
         assert!(out.css.contains("--e: var(--d);"), "{}", out.css);
     }
 
+    #[test]
+    fn long_alias_ring_open_in_each_mode_exports_all_tokens() {
+        const COUNT: usize = 5_000;
+        let vars = snap(
+            (0..COUNT)
+                .map(|i| {
+                    let target = format!("V:{}", (i + 1) % COUNT);
+                    let alias = json!({"type": "VARIABLE_ALIAS", "id": target});
+                    let light = if i == COUNT - 1 {
+                        json!(1)
+                    } else {
+                        alias.clone()
+                    };
+                    let dark = if i == 0 { json!(2) } else { alias };
+                    in_collection(
+                        row(
+                            &format!("V:{i}"),
+                            &format!("gap/{i}"),
+                            "FLOAT",
+                            json!({"Light": light, "Dark": dark}),
+                            json!(["GAP"]),
+                            None,
+                        ),
+                        "Theme",
+                        "Light",
+                    )
+                })
+                .collect(),
+        );
+        let out = export_css(&vars, &ExportOptions::default()).unwrap();
+        assert_eq!(out.tokens, COUNT);
+        assert!(out.report.is_empty(), "{:?}", out.report);
+    }
+
+    #[test]
+    fn cycle_walk_visits_each_edge_once_even_when_paths_share_tails() {
+        let targets = [None, Some(0), Some(1), Some(2), Some(5), Some(4), Some(5)];
+        let members: Vec<_> = (0..targets.len()).collect();
+        let mut visits = vec![AliasVisit::Finished; targets.len()];
+        let mut calls = [0; 7];
+        let mut cycles = Vec::new();
+        walk_alias_cycles(
+            &members,
+            &mut visits,
+            |i| {
+                calls[i] += 1;
+                targets[i]
+            },
+            |cycle| cycles.push(cycle.to_vec()),
+        );
+        assert_eq!(calls, [1; 7]);
+        assert_eq!(cycles, [vec![4, 5]]);
+    }
+
     /// Review: collections sharing a selector switch together, so a loop
     /// closing only when one is Light and the other Dark is no cycle while
     /// both darks are `[data-theme="dark"]` — but is once they are not.
@@ -2813,7 +2998,7 @@ mod tests {
         assert_eq!(
             names(&d.added),
             [
-                (":root".to_string(), "--c".to_string()),
+                (":where(:root)".to_string(), "--c".to_string()),
                 ("@theme inline".to_string(), "--color-c".to_string())
             ]
         );

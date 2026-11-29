@@ -215,7 +215,9 @@ pub(super) fn cmd_call(
     let st = db.open_existing(|path| crate::open_store!(path))?;
 
     let result: Result<Value, String> = if proxy::is_local_tool(&tool) {
-        match st.rtx(|r| dispatch::dispatch_read_tool(&tool, &args, upstream_status, &r, None)) {
+        match st.rtx(|r| {
+            dispatch::dispatch_read_tool(&tool, &args, upstream_status, &r, db.key.as_deref(), None)
+        }) {
             Some(r) => r,
             None => Err(format!("unknown tool: {tool}")),
         }

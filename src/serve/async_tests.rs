@@ -21,6 +21,18 @@ fn invalid_local_arguments_do_not_open_or_pull_a_mirror() {
             "figmog_search",
             json!({"file": missing, "query": "q", "limit": false}),
         ),
+        (
+            "figmog_images",
+            json!({"file": missing, "ids": ["1:1"], "renders": "false"}),
+        ),
+        (
+            "figmog_images",
+            json!({"file": missing, "ids": ["1:1"], "reuse": "true"}),
+        ),
+        (
+            "figmog_images",
+            json!({"file": missing, "ids": ["1:1"], "refresh": "true"}),
+        ),
         ("figmog_tree", json!([1, 2])),
     ] {
         let response = h.call(name, args);
@@ -70,7 +82,7 @@ fn detached_read_keeps_fjall_store_locked_after_session_closes() {
     h.manager.sessions.clear();
     let result = crate::cli::open_store_checked(&path, |path| crate::open_store!(path));
     assert!(matches!(result, Err(error) if error.contains("locked")));
-    assert!(sessions::read_tool(lease.view(), "figmog_node", &json!({"id":"0:0"})).is_ok());
+    assert!(sessions::read_tool(lease.view(), None, "figmog_node", &json!({"id":"0:0"})).is_ok());
     drop(lease);
     assert!(crate::cli::open_store_checked(&path, |path| crate::open_store!(path)).is_ok());
 }

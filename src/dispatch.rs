@@ -671,8 +671,12 @@ impl ReadCommand {
     /// per local read. Returns the `query::*` value unchanged; adapters
     /// add transport metadata (`figmog_status`'s `upstream`, serve's
     /// `ready`/`pull`) themselves.
-    pub(crate) fn execute<R: Readable>(self, r: &RootReaders<'_, R>) -> Result<Value, String> {
-        self.execute_counted(r, None)
+    pub(crate) fn execute<R: Readable>(
+        self,
+        r: &RootReaders<'_, R>,
+        file_key: Option<&str>,
+    ) -> Result<Value, String> {
+        self.execute_counted(r, file_key, None)
     }
 
     /// [`execute`](Self::execute), with the snapshot's node count when the
@@ -681,6 +685,7 @@ impl ReadCommand {
     pub(crate) fn execute_counted<R: Readable>(
         self,
         r: &RootReaders<'_, R>,
+        file_key: Option<&str>,
         node_count: Option<usize>,
     ) -> Result<Value, String> {
         let (
@@ -823,7 +828,7 @@ impl ReadCommand {
                 &tokens.unwrap_or_default(),
                 tailwind.unwrap_or(false),
                 map.as_ref(),
-                assets.as_ref(),
+                assets.map(|index| index.for_file(file_key)).as_ref(),
             ),
         }
     }
@@ -846,6 +851,7 @@ pub(crate) fn dispatch_read_tool<R: Readable>(
     args: &Value,
     upstream_status: &str,
     r: &RootReaders<'_, R>,
+    file_key: Option<&str>,
     node_count: Option<usize>,
 ) -> Option<Result<Value, String>> {
     let cmd = match ReadCommand::from_tool_args(name, args) {
@@ -854,7 +860,7 @@ pub(crate) fn dispatch_read_tool<R: Readable>(
         Err(e) => return Some(Err(e)),
     };
     let is_status = cmd == ReadCommand::Status;
-    Some(cmd.execute_counted(r, node_count).map(|mut v| {
+    Some(cmd.execute_counted(r, file_key, node_count).map(|mut v| {
         if is_status && let Some(obj) = v.as_object_mut() {
             obj.insert("upstream".to_string(), json!(upstream_status));
         }
@@ -1116,7 +1122,7 @@ pub(crate) fn tool_registry() -> Vec<ToolDef> {
                     },
                     "assets": {
                         "type": "object",
-                        "description": "The asset manifest `figmog assets export` writes ([assets] manifest, default figmog.assets.json): {icons: [{node_id, key, component, path, svg}], images: [{image_ref, path, url}]}. The figmog CLI and stdio relay pass the project's manifest; omit for none (assets by node id and imageRef only)."
+                        "description": "The asset manifest `figmog assets export` writes ([assets] manifest, default figmog.assets.json): {icons: [{file, node_id, key, component, path, svg}], images: [{image_ref, path, url}]}. Icons match by component key or by node id within the resolved file. The figmog CLI and stdio relay pass the project's manifest; omit for none (assets by node id and imageRef only)."
                     }
                 },
                 "required": ["id"]

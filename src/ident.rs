@@ -17,7 +17,7 @@ pub fn parse_file_ref(input: &str) -> Option<String> {
         "design" | "file" | "board" => {}
         _ => return None,
     }
-    let key = parts.next()?;
+    let key = parts.next()?.split(['?', '#']).next()?;
     is_file_key(key).then(|| key.to_string())
 }
 

@@ -23,7 +23,7 @@
 //! this one no longer produces are reported as `stale`, never deleted.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
 use serde_json::{Value, json};
@@ -62,6 +62,31 @@ pub(super) enum AssetsCommand {
     },
 }
 
+impl AssetsCommand {
+    /// All roots are read from one mirror. A bare node ID uses that
+    /// mirror too, or the project default when no URL selects a file.
+    pub(super) fn requested_file(&self) -> Result<Option<String>, String> {
+        let Self::Export { icons, images, .. } = self;
+        let mut files = BTreeSet::new();
+        for root in icons.iter().chain(images) {
+            let (key, _) = crate::ident::parse_node_ref(root)
+                .ok_or_else(|| format!("not a node id: {root:?}"))?;
+            if let Some(key) = key {
+                files.insert(key);
+            } else if root.contains("figma.com/") {
+                return Err(format!("not a Figma node URL with a file key: {root:?}"));
+            }
+        }
+        if files.len() > 1 {
+            let keys = files.into_iter().collect::<Vec<_>>().join(", ");
+            return Err(format!(
+                "asset roots name different Figma files ({keys}); export one file at a time"
+            ));
+        }
+        Ok(files.pop_first())
+    }
+}
+
 /// What the reads returned.
 struct Fetched {
     icon_trees: Vec<Value>,
@@ -89,9 +114,9 @@ pub(super) fn run(
         .ok_or("assets export writes into the project and does not take --db")?;
     let settings = layout.settings().assets;
     let root = &layout.project_root;
-    let manifest = normalized_path(&settings.manifest)?;
+    let manifest = casefolded_path(&normalized_path(&settings.manifest)?);
     for (key, dir) in [("icons", &settings.icons), ("images", &settings.images)] {
-        let output = normalized_path(dir)?;
+        let output = casefolded_path(&normalized_path(dir)?);
         if manifest.starts_with(&output) {
             return Err(format!(
                 "[assets] manifest ({}) must not be inside the {key} folder ({dir}): figmog writes that folder's files itself",
@@ -214,7 +239,7 @@ pub(super) fn run(
     // unusable name or SVG) must not drop its entry from a good manifest.
     let write = plan.skipped.is_empty() || *partial;
     let statuses = if write {
-        write_files(root, &plan, *force)?
+        write_files(root, &plan, &settings.manifest, *force)?
     } else {
         BTreeMap::new()
     };
@@ -281,11 +306,13 @@ fn read_direct(db: &Db, sources: &Sources) -> Result<Fetched, String> {
     let st = db.open(|path| crate::open_store!(path))?;
     let fetched = st.rtx(|r| -> Result<Fetched, String> {
         let read = |ids: &[String]| -> Result<Vec<Value>, String> {
-            ids.iter().map(|id| subtree_read(id).execute(&r)).collect()
+            ids.iter()
+                .map(|id| subtree_read(id).execute(&r, db.key.as_deref()))
+                .collect()
         };
         let icon_trees = read(&sources.icons)?;
         let image_trees = read(&sources.images)?;
-        let inventory = ReadCommand::Components.execute(&r)?;
+        let inventory = ReadCommand::Components.execute(&r, db.key.as_deref())?;
         Ok(Fetched {
             icon_trees,
             image_trees,
@@ -452,23 +479,26 @@ fn stale<'a>(
     previous: impl Iterator<Item = &'a str>,
     files: &BTreeMap<String, (Kind, Vec<u8>)>,
 ) -> Vec<&'a str> {
-    let live_casefolded: BTreeSet<String> = files.keys().map(|p| p.to_lowercase()).collect();
+    let live: BTreeSet<PathBuf> = files
+        .keys()
+        .filter_map(|p| normalized_path(p).ok())
+        .collect();
+    let live_casefolded: BTreeSet<PathBuf> = live.iter().map(|p| casefolded_path(p)).collect();
     previous
         .filter(|p| {
-            if files.contains_key(*p) {
+            let Ok(destination) = normalized_path(p) else {
+                return true;
+            };
+            if live.contains(&destination) {
                 return false;
             }
-            if !live_casefolded.contains(&p.to_lowercase()) {
+            if !live_casefolded.contains(&casefolded_path(&destination)) {
                 return true;
             }
             // A differently spelled old path is live only if looking it
             // up actually aliases a new filename on this filesystem.
             let alias = check_target(root, p).ok().and_then(|e| e.alias);
-            let actual = alias.map(|name| match p.rsplit_once('/') {
-                Some((dir, _)) => format!("{dir}/{name}"),
-                None => name,
-            });
-            !actual.is_some_and(|actual| files.contains_key(&actual))
+            !alias.is_some_and(|name| live.contains(&destination.with_file_name(name)))
         })
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -529,10 +559,7 @@ struct Existing {
 /// non-file itself, and no directory spelled differently on disk.
 fn check_target(root: &Path, rel: &str) -> Result<Existing, String> {
     check_project_path(rel).map_err(|e| format!("{rel}: {e}"))?;
-    let parts: Vec<&str> = rel
-        .split('/')
-        .filter(|p| !p.is_empty() && *p != ".")
-        .collect();
+    let parts: Vec<&str> = assets::path_parts(rel).collect();
     let mut path = root.to_path_buf();
     let mut alias = None;
     for (i, part) in parts.iter().enumerate() {
@@ -656,32 +683,65 @@ fn ensure_dirs(root: &Path, rel_dir: &[&str]) -> Result<(), String> {
 /// reports and manifests, but compare the components the writer will use.
 fn normalized_path(path: &str) -> Result<PathBuf, String> {
     check_project_path(path).map_err(|e| format!("{path}: {e}"))?;
-    Ok(Path::new(path)
-        .components()
-        .filter(|component| matches!(component, Component::Normal(_)))
-        .collect())
+    Ok(assets::path_parts(path).collect())
+}
+
+/// Compare planned destinations case-insensitively so exports can be
+/// written with the same directory spellings across filesystems.
+fn casefolded_path(path: &Path) -> PathBuf {
+    path.components()
+        .map(|part| {
+            part.as_os_str()
+                .to_str()
+                .expect("asset paths are UTF-8")
+                .to_lowercase()
+        })
+        .collect()
 }
 
 /// Validate the entire planned file/directory graph before looking at or
 /// writing targets. Existing-file checks cannot see directories introduced
 /// by another planned output.
 fn check_planned_paths(plan: &Plan) -> Result<(), String> {
-    let mut destinations = BTreeMap::new();
-    for path in plan.files.keys() {
+    let mut entries = BTreeMap::new();
+    for path in plan.files.keys().map(String::as_str) {
         let destination = normalized_path(path)?;
-        if let Some(previous) = destinations.insert(destination.clone(), path) {
-            return Err(format!(
-                "planned asset paths {previous:?} and {path:?} name the same file ({})",
-                destination.display()
-            ));
-        }
-    }
-    for (destination, path) in &destinations {
-        for parent in destination.ancestors().skip(1) {
-            if let Some(file) = destinations.get(parent) {
-                return Err(format!(
-                    "planned asset file {file:?} must be a directory for {path:?}"
-                ));
+        let casefolded = casefolded_path(&destination);
+        for (depth, (entry, folded)) in destination
+            .ancestors()
+            .zip(casefolded.ancestors())
+            .enumerate()
+        {
+            let is_file = depth == 0;
+            let Some((previous, source, was_file)) = entries.get(folded) else {
+                entries.insert(folded.to_path_buf(), (entry.to_path_buf(), path, is_file));
+                continue;
+            };
+            match (*was_file, is_file) {
+                (true, true) => {
+                    return Err(format!(
+                        "planned asset paths {source:?} and {path:?} name the same file ({})",
+                        entry.display()
+                    ));
+                }
+                (true, false) | (false, true) => {
+                    let (file, nested) = if is_file {
+                        (path, *source)
+                    } else {
+                        (*source, path)
+                    };
+                    return Err(format!(
+                        "planned asset file {file:?} must be a directory for {nested:?}"
+                    ));
+                }
+                (false, false) if previous != entry => {
+                    return Err(format!(
+                        "planned asset paths {source:?} and {path:?} use different spellings for the same directory ({} and {})",
+                        previous.display(),
+                        entry.display()
+                    ));
+                }
+                (false, false) => {}
             }
         }
     }
@@ -689,11 +749,12 @@ fn check_planned_paths(plan: &Plan) -> Result<(), String> {
 }
 
 /// Check every planned file, then write the ones whose bytes (or
-/// on-disk spelling) differ. Returns each path's status (`written` /
-/// `unchanged`).
+/// on-disk spelling) differ. Publish the manifest after all its outputs
+/// succeed. Returns each path's status (`written` / `unchanged`).
 fn write_files(
     root: &Path,
     plan: &Plan,
+    manifest: &str,
     force: bool,
 ) -> Result<BTreeMap<String, &'static str>, String> {
     check_planned_paths(plan)?;
@@ -725,14 +786,14 @@ fn write_files(
         }
         statuses.insert(rel.clone(), status);
     }
-    for (rel, status) in &statuses {
+    let outputs = statuses
+        .iter()
+        .filter(|(path, _)| path.as_str() != manifest);
+    for (rel, status) in outputs.chain(statuses.get_key_value(manifest)) {
         if *status != "written" {
             continue;
         }
-        let parts: Vec<&str> = rel
-            .split('/')
-            .filter(|p| !p.is_empty() && *p != ".")
-            .collect();
+        let parts: Vec<&str> = assets::path_parts(rel).collect();
         let (name, dirs) = parts.split_last().expect("checked: a file path");
         ensure_dirs(root, dirs)?;
         let dir = dirs.iter().fold(root.to_path_buf(), |p, d| p.join(d));
@@ -740,7 +801,7 @@ fn write_files(
         check_target(root, rel)?;
         // A case-only rename: move the old spelling aside first, so the
         // new file gets the new name on a case-insensitive filesystem.
-        let aside = match aliases.get(rel) {
+        let renamed = match aliases.get(rel) {
             Some(alias) => {
                 let aside = (0..100)
                     .map(|n| temp_name(&dir, name, 1000 + n))
@@ -748,12 +809,22 @@ fn write_files(
                     .ok_or_else(|| format!("renaming {rel}: no free temporary name"))?;
                 std::fs::rename(dir.join(alias), &aside)
                     .map_err(|e| format!("renaming {alias} for {rel}: {e}"))?;
-                Some(aside)
+                Some((alias, aside))
             }
             None => None,
         };
-        write_atomic(&dir, name, &plan.files[rel].1).map_err(|e| format!("writing {rel}: {e}"))?;
-        if let Some(aside) = aside {
+        if let Err(error) = write_atomic(&dir, name, &plan.files[rel].1) {
+            if let Some((alias, aside)) = renamed {
+                std::fs::rename(&aside, dir.join(alias)).map_err(|restore| {
+                    format!(
+                        "writing {rel}: {error}; restoring {alias} from {}: {restore}",
+                        aside.display()
+                    )
+                })?;
+            }
+            return Err(format!("writing {rel}: {error}"));
+        }
+        if let Some((_, aside)) = renamed {
             std::fs::remove_file(&aside)
                 .map_err(|e| format!("removing the old spelling of {rel}: {e}"))?;
         }
@@ -810,6 +881,7 @@ mod tests {
         for paths in [
             ["src/./icons/index.ts", "src/icons/index.ts"],
             ["./src/icons/index.ts", "src//icons/index.ts"],
+            ["src/icons/Index.ts", "src/icons/index.ts"],
             ["src", "src/icons/IconA.tsx"],
             ["src/./icons/svg", "src/icons/svg/IconA.svg"],
         ] {
@@ -830,7 +902,8 @@ mod tests {
                     images: vec![],
                     skipped: vec![],
                 };
-                let error = write_files(dir.path(), &plan, force).unwrap_err();
+                let error =
+                    write_files(dir.path(), &plan, "figmog.assets.json", force).unwrap_err();
                 assert!(error.contains("planned asset"), "{error}");
                 assert_eq!(
                     std::fs::read_dir(dir.path()).unwrap().count(),
@@ -839,6 +912,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn failed_asset_write_keeps_the_previous_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let manifest = "figmog.assets.json";
+        let previous = format!("{},\n  \"version\": 1\n}}\n", assets::manifest_header());
+        std::fs::write(root.join(manifest), &previous).unwrap();
+
+        let name = "IconSquare.tsx";
+        let icons = root.join("src/icons");
+        std::fs::create_dir_all(&icons).unwrap();
+        // Force the atomic writer to fail after preflight, even as root.
+        for n in 0..100 {
+            std::fs::File::create(temp_name(&icons, name, n)).unwrap();
+        }
+        let plan = Plan {
+            files: [
+                (manifest.into(), (Kind::Generated, b"new manifest".to_vec())),
+                (
+                    format!("src/icons/{name}"),
+                    (Kind::Generated, b"new icon".to_vec()),
+                ),
+            ]
+            .into(),
+            icons: vec![],
+            images: vec![],
+            skipped: vec![],
+        };
+
+        let error = write_files(root, &plan, manifest, false).unwrap_err();
+        assert!(
+            error.contains("writing src/icons/IconSquare.tsx"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(manifest)).unwrap(),
+            previous
+        );
     }
 
     /// Case-insensitive filesystems, simulated: a lookup of `IconStar.tsx`
@@ -897,7 +1010,7 @@ mod tests {
             images: vec![],
             skipped: vec![],
         };
-        let statuses = write_files(root, &plan, false).unwrap();
+        let statuses = write_files(root, &plan, "figmog.assets.json", false).unwrap();
         assert_eq!(statuses["icons/IconStar.tsx"], "written");
         let names = entry_names(&root.join("icons")).unwrap();
         // Case-sensitive: both spellings are separate files (the old one
@@ -913,7 +1026,7 @@ mod tests {
         assert_eq!(std::fs::read(root.join("icons/IconStar.tsx")).unwrap(), new);
         // Unchanged bytes: nothing written.
         assert_eq!(
-            write_files(root, &plan, false).unwrap()["icons/IconStar.tsx"],
+            write_files(root, &plan, "figmog.assets.json", false).unwrap()["icons/IconStar.tsx"],
             "unchanged"
         );
     }
