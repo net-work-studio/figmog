@@ -1596,14 +1596,18 @@ fn assets_export_routes_through_the_owner_and_the_relay_passes_the_manifest() {
     )
     .unwrap();
     let mut fixture = common::fixture_v1();
-    fixture["document"]["children"][0]["children"][0]["fills"] =
-        json!([{"type": "IMAGE", "imageRef": "feed01", "scaleMode": "FILL"}]);
+    fixture["document"]["children"][0]["children"][0]["fills"] = json!([
+        {"type": "IMAGE", "imageRef": "feed01", "scaleMode": "FILL"},
+        {"type": "IMAGE", "imageRef": "feed02", "scaleMode": "FILL"}
+    ]);
     fixture["document"]["children"][1]["children"][0]["children"][1]["fills"] =
         json!([{"type": "IMAGE", "imageRef": "dead01", "scaleMode": "FILL"}]);
     seed(repo.path(), KEY, &fixture);
     seed(repo.path(), OTHER, &fixture);
     let mut png = b"\x89PNG\r\n\x1a\nsynthetic".to_vec();
     png.resize(850 * 1024, 0);
+    let mut other_png = png.clone();
+    other_png.resize(1536 * 1024, 1);
     {
         let db = mirror_root(repo.path()).join(KEY).join("db");
         let mut st = figmog::open_store!(&db);
@@ -1644,6 +1648,8 @@ fn assets_export_routes_through_the_owner_and_the_relay_passes_the_manifest() {
             }
             let (key, rec) = blob("fill", "feed01", "png", png.clone());
             tx.upsert(&Id::ImageBlob(key), &Rec::ImageBlob(rec));
+            let (key, rec) = blob("fill", "feed02", "png", other_png.clone());
+            tx.upsert(&Id::ImageBlob(key), &Rec::ImageBlob(rec));
         });
     }
     let fake = Arc::new(FakeFigma {
@@ -1658,7 +1664,43 @@ fn assets_export_routes_through_the_owner_and_the_relay_passes_the_manifest() {
             .env("FIGMOG_API_BASE", api),
     );
     relay.initialize();
-    assert!(discovery(repo.path()).is_some(), "the owner is running");
+    let owner = discovery(repo.path()).expect("the owner is running");
+
+    // On the wire, neither the batch nor even an individual large fill is
+    // one frame. A second client can read while this client pauses its stream.
+    let mut socket =
+        std::os::unix::net::UnixStream::connect(owner["socket"].as_str().unwrap()).unwrap();
+    socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+    writeln!(socket, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "figmog_internal_asset_stream", "arguments": {"ids": ["1:1"], "renders": false, "file": KEY}
+    }})).unwrap();
+    let mut reader = BufReader::new(socket);
+    let mut parts = Vec::new();
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        assert!(
+            line.len() <= 700 * 1024,
+            "oversized asset frame: {}",
+            line.len()
+        );
+        let message: Value = serde_json::from_str(&line).unwrap();
+        if message["id"] == 1 {
+            assert_eq!(
+                message["result"]["content"][0]["text"],
+                r#"{"streamed":true}"#
+            );
+            break;
+        }
+        assert_eq!(message["method"], "notifications/figmog/asset-part");
+        if parts.is_empty() {
+            relay
+                .call("figmog_node", json!({"id": "1:1", "file": KEY}))
+                .unwrap();
+        }
+        parts.push(message["params"]["subject"].as_str().unwrap().to_string());
+    }
+    assert_eq!(parts, ["feed01", "feed01", "feed02", "feed02", "feed02"]);
 
     let out = common::command()
         .args([
@@ -1674,7 +1716,7 @@ fn assets_export_routes_through_the_owner_and_the_relay_passes_the_manifest() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(summary["written"], 7, "{summary}");
+    assert_eq!(summary["written"], 8, "{summary}");
     let names: Vec<&str> = summary["icons"]
         .as_array()
         .unwrap()
@@ -1686,6 +1728,13 @@ fn assets_export_routes_through_the_owner_and_the_relay_passes_the_manifest() {
     assert_eq!(image["image_ref"], "feed01");
     let path = image["path"].as_str().unwrap();
     assert_eq!(std::fs::read(repo.path().join(path)).unwrap(), png);
+    let image = &summary["images"][1];
+    assert_eq!(image["image_ref"], "feed02");
+    let other_path = image["path"].as_str().unwrap();
+    assert_eq!(
+        std::fs::read(repo.path().join(other_path)).unwrap(),
+        other_png
+    );
     assert_eq!(fake.image_requests.load(Ordering::SeqCst), 0);
 
     relay.send(
@@ -1701,7 +1750,7 @@ fn assets_export_routes_through_the_owner_and_the_relay_passes_the_manifest() {
     );
     let error = relay
         .call(
-            "figmog_internal_asset_images",
+            "figmog_internal_asset_stream",
             json!({"ids": ["1:1"], "renders": false, "file": KEY}),
         )
         .unwrap_err();

@@ -829,10 +829,7 @@ impl Settings {
                 "color_scheme": VERIFY_COLOR_SCHEME,
                 "state": VERIFY_STATE,
             },
-            "tokens": {
-                "format": self.tokens.format.as_str(),
-                "modes": self.tokens.modes,
-            },
+            "tokens": self.tokens.export_options().to_json(),
             "assets": {
                 "icons": self.assets.icons,
                 "images": self.assets.images,
@@ -2113,6 +2110,7 @@ mod tests {
             serde_json::json!({
                 "format": "css",
                 "modes": {"Brand/Acme": ":root", "Brand/Off": "", "Theme/Dark": ".dark"},
+                "mode_overrides": [["Theme/Dark", ".dark"]],
             })
         );
     }

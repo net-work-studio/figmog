@@ -45,21 +45,22 @@ interface Box {
   height: number;
 }
 
-interface Run {
-  text: string;
+interface Style {
   css?: Record<string, string>;
   tailwind?: string;
 }
 
-interface SpecNode {
+interface Run extends Style {
+  text: string;
+}
+
+interface SpecNode extends Style {
   id: string;
   type: string;
   design?: { absoluteBoundingBox?: Box };
   layout?: { sizing?: { horizontal: string; vertical: string } };
   values?: object;
-  css?: Record<string, string>;
-  tailwind?: string;
-  content?: { text?: string; runs?: Run[] };
+  content?: { text?: string; runs?: Run[]; text_clamp?: Style };
   children: SpecNode[];
 }
 
@@ -95,6 +96,10 @@ function render(node: SpecNode, mode: Mode): string {
   } else {
     inner = node.children.map((child) => render(child, mode)).join("");
   }
+  const clamp = node.content?.text_clamp;
+  if (clamp !== undefined) {
+    inner = `<span ${attributes(mode, clamp.css, clamp.tailwind)}>${inner}</span>`;
+  }
   return `<div data-id="${escape(node.id)}" ${attributes(mode, node.css, node.tailwind)}>${inner}</div>`;
 }
 
@@ -106,7 +111,7 @@ function walk(node: SpecNode, visit: (node: SpecNode, ancestors: SpecNode[]) => 
 function candidates(spec: Spec): string[] {
   const out = new Set<string>();
   walk(spec.node, (node) => {
-    for (const hint of [node.tailwind, ...(node.content?.runs ?? []).map((run) => run.tailwind)]) {
+    for (const hint of [node.tailwind, node.content?.text_clamp?.tailwind, ...(node.content?.runs ?? []).map((run) => run.tailwind)]) {
       for (const cls of (hint ?? "").split(" ")) if (cls !== "") out.add(cls);
     }
   });
@@ -244,19 +249,19 @@ describe("figmog spec's CSS translation in Chromium", () => {
       });
     });
 
-    test(`${mode}: a fixed-height text box paints only the allowed lines`, async () => {
+    test(`${mode}: a fixed-height text box paints both allowed taller lines`, async () => {
       const text = page(mode).locator('[data-id="2:35"]');
-      assert.equal(await text.textContent(), "First line\nSecond line\nThird line\nFourth line\nFifth line");
+      assert.equal(await text.textContent(), "First\nSecond\nThird");
       const { width, height, data } = decodePng(await text.screenshot({ scale: "css" }));
       assert.equal(height, 100);
-      const painted = Array.from({ length: 5 }, () => false);
+      const painted = [false, false, false];
       for (let y = 0; y < height; y++) {
         for (let x = 0; x < width; x++) {
           const red = data[(y * width + x) * 4];
-          if (red !== undefined && red < 80) painted[Math.floor(y / 20)] = true;
+          if (red !== undefined && red < 80) painted[Math.floor(y / 36)] = true;
         }
       }
-      assert.deepEqual(painted, [true, true, false, false, false]);
+      assert.deepEqual(painted, [true, true, false]);
     });
   }
 });

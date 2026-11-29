@@ -213,35 +213,27 @@ pub(super) fn tools_rows(tools: &[Value]) -> Value {
     Value::Array(rows)
 }
 
-/// Like [`try_call`], but for `figmog_images` specifically (v0.0.2 spec
-/// §5): returns the raw MCP `result` object (`{"content": [...],
-/// "isError": ...}`) rather than the unwrapped domain `Value` of other
-/// local tools. `figmog_images`'s content mixes a text manifest block
-/// with per-item payload blocks — `image` (base64, raster formats) or
-/// `text` (raw markup, SVG — see `images::to_mcp_content`'s own doc
-/// comment) — `interpret_call_response`'s "parse `content[0]`'s text as
-/// figmog's own JSON" contract only fits the single-text-block shape
-/// every other local tool returns. Image and asset exports need the
-/// whole array to decode the payload blocks and write files themselves.
-pub(super) fn try_images_call(
+/// An asset call has one private socket and consumes its chunks as they
+/// arrive. The final response confirms the transfer completed.
+pub(super) fn try_assets_call(
     route: &Route,
-    tool: &str,
     args: Value,
-) -> Option<Result<Value, String>> {
+    mut receive: impl FnMut(&Value) -> Result<(), String>,
+) -> Option<Result<(), String>> {
     with_client(route, |client| {
-        let resp = send_and_recv(
-            client,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {"name": tool, "arguments": args.clone()},
-            }),
-        )?;
-        if let Some(err) = resp.get("error") {
-            return Err(Failure::Error(protocol_error_message(err)));
+        let tool = crate::serve::ASSET_STREAM;
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": tool, "arguments": args}});
+        let resp = send_and_recv_with(client, &request, |notice| {
+            if notice["method"] == crate::serve::ASSET_PART {
+                receive(&notice["params"])?;
+            }
+            Ok(())
+        })?;
+        if interpret_call_response(tool, resp)?["streamed"] != true {
+            return Err("serve did not complete the asset stream".to_string().into());
         }
-        Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+        Ok(())
     })
 }
 
@@ -449,6 +441,14 @@ fn tools_list_over(client: Client) -> Result<Vec<Value>, Failure> {
 /// skipped until the response to `frame`'s own id arrives (NWS-2959). A
 /// "not accepted" answer from a closing owner is [`Failure::NotAccepted`].
 fn send_and_recv(client: Client, frame: &Value) -> Result<Value, Failure> {
+    send_and_recv_with(client, frame, |_| Ok(()))
+}
+
+fn send_and_recv_with(
+    client: Client,
+    frame: &Value,
+    mut receive: impl FnMut(&Value) -> Result<(), String>,
+) -> Result<Value, Failure> {
     let Client {
         mut reader,
         mut writer,
@@ -477,6 +477,7 @@ fn send_and_recv(client: Client, frame: &Value) -> Result<Value, Failure> {
             }
             return Ok(resp.into_inner());
         }
+        receive(&resp)?;
     }
 }
 

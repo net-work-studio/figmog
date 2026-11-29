@@ -1502,7 +1502,7 @@
                     "name": "Clamped",
                     "type": "TEXT",
                     "blendMode": "PASS_THROUGH",
-                    "characters": "First line\nSecond line\nThird line\nFourth line\nFifth line",
+                    "characters": "First\nSecond\nThird",
                     "fills": [
                       {
                         "type": "SOLID",
@@ -1536,8 +1536,26 @@
                       "textTruncation": "ENDING",
                       "maxLines": 2
                     },
-                    "characterStyleOverrides": [],
-                    "styleOverrideTable": {},
+                    "characterStyleOverrides": [
+                      1,
+                      1,
+                      1,
+                      1,
+                      1,
+                      1,
+                      1,
+                      1,
+                      1,
+                      1,
+                      1,
+                      1
+                    ],
+                    "styleOverrideTable": {
+                      "1": {
+                        "lineHeightPx": 36,
+                        "lineHeightUnit": "PIXELS"
+                      }
+                    },
                     "lineTypes": [
                       "NONE"
                     ],

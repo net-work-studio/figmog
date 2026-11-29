@@ -378,10 +378,12 @@ fn edge_cases_spec() {
     // Text: auto-resize, truncation, mixed runs.
     assert_eq!(node("2:31")["css"]["white-space"], "pre");
     assert_eq!(node("2:34")["css"]["text-overflow"], "ellipsis");
-    assert_eq!(node("2:35")["css"]["-webkit-line-clamp"], "2");
+    assert!(node("2:34")["content"]["text_clamp"].is_null());
+    let clamped = node("2:35");
+    assert_eq!(clamped["css"]["height"], "100px");
     assert_eq!(
-        node("2:35")["css"]["clip-path"],
-        "inset(0 0 max(0px, calc(100% - 2lh)) 0)"
+        clamped["content"]["text_clamp"]["css"]["-webkit-line-clamp"],
+        "2"
     );
     let runs = &node("2:33")["content"]["runs"];
     assert_eq!(runs[1]["text"], "42");

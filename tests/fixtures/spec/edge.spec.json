@@ -2618,14 +2618,43 @@
           {
             "children": [],
             "content": {
-              "text": "First line\nSecond line\nThird line\nFourth line\nFifth line"
+              "runs": [
+                {
+                  "css": {
+                    "line-height": "36px"
+                  },
+                  "end": 12,
+                  "start": 0,
+                  "style": 1,
+                  "tailwind": "leading-[36px]",
+                  "text": "First\nSecond",
+                  "typography": {
+                    "line_height": {
+                      "raw": 36,
+                      "untokenized": true
+                    }
+                  }
+                },
+                {
+                  "end": 18,
+                  "start": 12,
+                  "style": 0,
+                  "text": "\nThird"
+                }
+              ],
+              "text": "First\nSecond\nThird",
+              "text_clamp": {
+                "css": {
+                  "-webkit-box-orient": "vertical",
+                  "-webkit-line-clamp": "2",
+                  "display": "-webkit-box",
+                  "overflow": "hidden"
+                },
+                "tailwind": "overflow-hidden line-clamp-2"
+              }
             },
             "css": {
-              "-webkit-box-orient": "vertical",
-              "-webkit-line-clamp": "2",
-              "clip-path": "inset(0 0 max(0px, calc(100% - 2lh)) 0)",
               "color": "var(--color-text-primary)",
-              "display": "-webkit-box",
               "flex-shrink": "0",
               "font-family": "\"Inter\"",
               "font-size": "14px",
@@ -2673,7 +2702,7 @@
               }
             },
             "name": "Clamped",
-            "tailwind": "w-[200px] h-[100px] shrink-0 overflow-hidden [clip-path:inset(0_0_max(0px,_calc(100%_-_2lh))_0)] text-text-primary [font-family:\"Inter\"] text-[14px] [font-weight:400] leading-[20px] whitespace-pre-wrap line-clamp-2",
+            "tailwind": "w-[200px] h-[100px] shrink-0 overflow-hidden text-text-primary [font-family:\"Inter\"] text-[14px] [font-weight:400] leading-[20px] whitespace-pre-wrap",
             "type": "TEXT",
             "values": {
               "fill": [

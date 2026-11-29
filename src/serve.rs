@@ -1393,7 +1393,8 @@ fn request_loop(
             mode
         };
 
-        let over_limit = pending.count(to) >= MAX_PENDING_PER_REQUESTER;
+        let pending_count = pending.count(to);
+        let over_limit = pending_count >= MAX_PENDING_PER_REQUESTER;
         offload.staged = None;
         offload.op_notice = None;
         let upstream_status = offload
@@ -1409,6 +1410,17 @@ fn request_loop(
                         "too many pending requests on this connection (limit {MAX_PENDING_PER_REQUESTER}); wait for responses before sending more"
                     ));
                 }
+                let asset_socket = if name == ASSET_STREAM {
+                    if pending_count != 0 {
+                        return Err("asset transfers require an idle socket connection".into());
+                    }
+                    match to {
+                        ReplyTo::Socket(id) if !relay_conn => Some((id, registry.clone())),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 handle_tool_call(
                     manager,
                     offload,
@@ -1417,6 +1429,7 @@ fn request_loop(
                     interval_dur,
                     name,
                     args,
+                    asset_socket,
                     if matches!(to, ReplyTo::Stdio) || relay_conn {
                         sessions::SessionResolution::AutoOpen
                     } else {
@@ -1545,7 +1558,7 @@ impl<F: FnMut(&str, &Value) -> Result<ToolOutput, String>> mcp::ToolHandler for 
     }
 
     fn accepts_hidden(&self, name: &str) -> bool {
-        self.socket && (writes::is_internal(name) || name == ASSET_IMAGES)
+        self.socket && (writes::is_internal(name) || name == ASSET_STREAM)
     }
 }
 
@@ -1818,7 +1831,39 @@ fn file_mismatch_note(msg: String, explicit_key: Option<&str>, url_key: Option<&
 
 /// Full asset payloads and one kind of image, for `assets export` on the
 /// local control socket. The MCP preview tool remains separately capped.
-pub(crate) const ASSET_IMAGES: &str = "figmog_internal_asset_images";
+pub(crate) const ASSET_STREAM: &str = "figmog_internal_asset_stream";
+pub(crate) const ASSET_PART: &str = "notifications/figmog/asset-part";
+pub(crate) const ASSET_CHUNK_BYTES: usize = 512 * 1024;
+
+fn stream_asset(
+    registry: &ConnRegistry,
+    id: u64,
+    item: crate::images::ImageItem,
+) -> Result<(), String> {
+    let send = |params| {
+        registry
+            .send_stream_part(
+                id,
+                frame(&serde_json::json!({
+                    "jsonrpc": "2.0", "method": ASSET_PART, "params": params,
+                })),
+            )
+            .then_some(())
+            .ok_or_else(|| "asset transfer's socket closed".to_string())
+    };
+    if let Some(error) = item.error {
+        return send(serde_json::json!({"subject": item.subject, "error": error}));
+    }
+    if item.bytes.is_empty() {
+        return send(serde_json::json!({"subject": item.subject, "data": ""}));
+    }
+    for chunk in item.bytes.chunks(ASSET_CHUNK_BYTES) {
+        send(
+            serde_json::json!({"subject": item.subject, "data": crate::images::base64_encode(chunk)}),
+        )?;
+    }
+    Ok(())
+}
 
 struct ImageArgs {
     ids: Vec<String>,
@@ -1864,6 +1909,7 @@ fn handle_tool_call(
     interval: Duration,
     name: &str,
     args: &Value,
+    asset_socket: Option<(u64, ConnRegistry)>,
     resolution: sessions::SessionResolution,
 ) -> Result<ToolOutput, String> {
     // Reject disconnected requests before any store open, pull, or upstream
@@ -1878,7 +1924,7 @@ fn handle_tool_call(
         // shared dispatcher against the selected published view below.
         dispatch::ReadCommand::from_tool_args(name, args)?;
     }
-    let asset_images = name == ASSET_IMAGES;
+    let asset_images = name == ASSET_STREAM;
     let image_args = (name == "figmog_images" || asset_images)
         .then(|| ImageArgs::parse(args))
         .transpose()?;
@@ -2020,19 +2066,36 @@ fn handle_tool_call(
                 (true, true) => Selection::Renders,
                 (true, false) => Selection::Both,
             };
+            if asset_images {
+                let (id, registry) =
+                    asset_socket.ok_or("asset transfers require a direct socket connection")?;
+                session.deliver_images(
+                    &images.ids,
+                    &images.format,
+                    images.scale,
+                    selection,
+                    sessions::ImageDelivery::Stream {
+                        emit: Box::new(move |item| stream_asset(&registry, id, item)),
+                        finish: Box::new(move |result| {
+                            reply.send(
+                                result.map(|()| {
+                                    ToolOutput::Json(serde_json::json!({"streamed": true}))
+                                }),
+                                false,
+                            );
+                        }),
+                    },
+                )?;
+                return Ok(ToolOutput::Deferred(token));
+            }
             session.images(
                 &images.ids,
                 &images.format,
                 images.scale,
                 selection,
                 Box::new(move |result| {
-                    let output = result.map(|items| {
-                        ToolOutput::Raw(if asset_images {
-                            images::to_asset_content(&items)
-                        } else {
-                            images::to_mcp_content(&items)
-                        })
-                    });
+                    let output =
+                        result.map(|items| ToolOutput::Raw(images::to_mcp_content(&items)));
                     reply.send(output, false);
                 }),
             )?;

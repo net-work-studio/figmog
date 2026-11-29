@@ -116,11 +116,27 @@ impl Conn {
         self.wake.notify_one();
     }
 
+    /// Called only off the loop. Wait for the writer to consume the
+    /// previous frame so a large transfer cannot build up a queue.
+    fn enqueue_stream_part(&self, frame: String) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        while queue.bytes != 0 && !queue.closing {
+            queue = self.wake.wait(queue).unwrap();
+        }
+        if queue.closing {
+            return false;
+        }
+        queue.bytes = frame.len();
+        queue.frames.push_back(frame);
+        self.wake.notify_one();
+        true
+    }
+
     /// Clean close: accept no new frames, flush what is queued.
     fn close(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
         self.queue.lock().unwrap().closing = true;
-        self.wake.notify_one();
+        self.wake.notify_all();
     }
 
     /// Drop the connection now: discard its queue and shut the socket, which
@@ -132,7 +148,7 @@ impl Conn {
             queue.closing = true;
             queue.frames.clear();
         }
-        self.wake.notify_one();
+        self.wake.notify_all();
         let _ = self.stream.shutdown(Shutdown::Both);
     }
 
@@ -157,6 +173,7 @@ impl Conn {
                 let mut queue = self.queue.lock().unwrap();
                 queue.bytes -= frame.len();
                 queue.in_flight = false;
+                self.wake.notify_all();
             }
             if !written {
                 self.abort();
@@ -260,6 +277,12 @@ impl Connections {
         if let Some(conn) = conn {
             conn.enqueue(frame);
         }
+    }
+
+    /// Backpressure for the single asset stream on a private CLI socket.
+    pub(crate) fn send_stream_part(&self, conn_id: u64, frame: String) -> bool {
+        let conn = self.state.lock().unwrap().conns.get(&conn_id).cloned();
+        conn.is_some_and(|conn| conn.enqueue_stream_part(frame))
     }
 
     /// `conn_id` sent `initialize`: send it notifications from now on.

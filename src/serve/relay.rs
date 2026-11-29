@@ -644,7 +644,7 @@ impl Relay {
             .unwrap_or_default()
             .to_string();
         if crate::serve::writes::is_internal(&name)
-            || name == super::ASSET_IMAGES
+            || name == super::ASSET_STREAM
             || !crate::proxy::is_local_tool(&name)
         {
             return Ok(());

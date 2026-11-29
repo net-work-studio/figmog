@@ -448,21 +448,29 @@ fn fetch_routed(
     fill_nodes: &[String],
 ) -> Result<(Blobs, Blobs), String> {
     let call = |args: Value| -> Result<Blobs, String> {
-        let result = socket::try_images_call(route, crate::serve::ASSET_IMAGES, args)
-            .unwrap_or_else(|| Err("the running figmog serve went away; retry".into()))?;
-        Ok(super::images::from_socket_result(result)?
-            .into_iter()
-            .filter_map(|f| {
-                let subject = f.entry.get("id").or_else(|| f.entry.get("ref"))?;
-                let subject = subject.as_str()?.to_string();
-                let value = match (f.data, f.entry["error"].as_str()) {
-                    (Some(bytes), None) => Ok(bytes),
-                    (_, Some(e)) => Err(e.to_string()),
-                    (None, None) => Err("serve returned no data for this asset".into()),
-                };
-                Some((subject, value))
-            })
-            .collect())
+        let mut blobs = Blobs::new();
+        socket::try_assets_call(route, args, |part| {
+            let subject = part["subject"]
+                .as_str()
+                .ok_or("serve returned an asset part with no subject")?;
+            if let Some(error) = part["error"].as_str() {
+                blobs.insert(subject.to_string(), Err(error.to_string()));
+            } else {
+                let data = part["data"]
+                    .as_str()
+                    .ok_or("serve returned an asset part with no data")?;
+                let bytes = blobs
+                    .entry(subject.to_string())
+                    .or_insert_with(|| Ok(Vec::new()));
+                bytes
+                    .as_mut()
+                    .map_err(|error| error.clone())?
+                    .extend(images::base64_decode(data)?);
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|| Err("the running figmog serve went away; retry".into()))?;
+        Ok(blobs)
     };
     let renders = if icon_ids.is_empty() {
         Blobs::new()

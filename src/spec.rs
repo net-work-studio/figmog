@@ -2292,18 +2292,21 @@ impl Cx<'_> {
                 .is_some_and(|text| text.contains(['\n', '\r', '\u{2028}', '\u{2029}']));
             css.lit("overflow", "hidden");
             if lines > 1 || hard_break {
-                css.lit("display", "-webkit-box");
-                css.lit("-webkit-box-orient", "vertical");
-                css.lit("-webkit-line-clamp", lines.to_string());
                 if lines == 1 {
                     css.lit("white-space", "pre-wrap");
                 }
-                // An explicit box height can leave clamped lines visible.
-                // Clip their paint without shrinking the box.
-                css.lit(
-                    "clip-path",
-                    format!("inset(0 0 max(0px, calc(100% - {lines}lh)) 0)"),
-                );
+                // An inner box sizes itself to the actual clamped lines,
+                // including taller runs, independently of the node's height.
+                let mut clamp = Css::default();
+                clamp.lit("display", "-webkit-box");
+                clamp.lit("-webkit-box-orient", "vertical");
+                clamp.lit("-webkit-line-clamp", lines.to_string());
+                clamp.lit("overflow", "hidden");
+                let mut wrapper = json!({"css": clamp.to_json()});
+                if self.tailwind {
+                    wrapper["tailwind"] = json!(clamp.tailwind());
+                }
+                content.insert("text_clamp".into(), wrapper);
             } else {
                 css.lit("text-overflow", "ellipsis");
                 css.lit("white-space", "pre");
@@ -2714,14 +2717,12 @@ mod tests {
         assert_eq!(css["height"], "32px");
         assert_eq!(css["line-height"], "16px");
         assert_eq!(css["white-space"], "pre-wrap");
-        assert_eq!(css["-webkit-line-clamp"], "1");
-        assert_eq!(css["clip-path"], "inset(0 0 max(0px, calc(100% - 1lh)) 0)");
-        let hint = node["tailwind"].as_str().unwrap();
+        assert!(css["-webkit-line-clamp"].is_null());
+        let wrapper = &node["content"]["text_clamp"];
+        assert_eq!(wrapper["css"]["-webkit-line-clamp"], "1");
+        assert!(wrapper["css"]["height"].is_null());
+        let hint = wrapper["tailwind"].as_str().unwrap();
         assert!(hint.contains("line-clamp-1"), "{hint}");
-        assert!(
-            hint.contains("[clip-path:inset(0_0_max(0px,_calc(100%_-_1lh))_0)]"),
-            "{hint}"
-        );
     }
 
     fn subtree(root: &Value) -> SpecTree<'_> {

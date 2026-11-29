@@ -2127,8 +2127,10 @@ is skipped (above). `figmog doctor` reports unknown keys as a warning.
 `figmog settings` prints `{project_root, config (the figmog.toml path or
 null), files, unknown_keys, stack: {framework, styling, tokens,
 tokens_path}, inspector: {enabled, shortcut}, verify: {loop, dev_server,
-threshold, viewports, color_scheme, state}, tokens: {format, modes}}`
-(`tokens_path` is absolute).
+threshold, viewports, color_scheme, state}, tokens: {format, modes,
+mode_overrides?}}` (`tokens_path` is absolute). The optional
+`mode_overrides` contains ordered `[mode, selector]` pairs applied after
+`modes`. The `tokens` object can be passed directly to `figmog_spec`.
 It does not take `--db`.
 
 **Legacy roots.** Every existing `.figmog` directory between the working
@@ -2566,6 +2568,10 @@ style and the runs' overrides name every variable in them.
   Explicit normal styles reset inherited italics, text case and letter
   spacing. Mixed text applies decorations on each run, including base
   runs, so an override can remove them.
+- `content.text_clamp` (`css` and optional `tailwind`): apply these styles
+  to an inner span around `content.text` or all of `content.runs`. The
+  node itself keeps its layout and text styles. The span inherits the
+  text styles and sizes itself to the permitted lines, including taller runs.
 - `content.assets`: `{kind: "image", node_id, paint, image_ref,
   scale_mode}` per visible `IMAGE` fill; `{kind: "vector", node_id,
   format: "svg"}` for a node CSS can't draw (`VECTOR`,
@@ -2619,7 +2625,7 @@ Per node, from the parent's layout and its own:
 | opacity | `opacity` |
 | typography | `font-family` (quoted), `font-size`, `font-weight`, `line-height` (`normal` for auto), `letter-spacing`, `font-style: italic`, `text-align`, `text-transform` / `font-variant-caps`, `text-decoration-line` |
 | text | `white-space: pre-wrap` (Figma keeps newlines and runs of spaces); `textAutoResize: WIDTH_AND_HEIGHT` → `pre`; `HEIGHT` and `NONE` follow from the sizing |
-| `textTruncation: ENDING` | One line without a hard break uses `overflow: hidden; text-overflow: ellipsis; white-space: pre`. Clamped text uses `-webkit-line-clamp` and clips paint below the line limit while preserving the box height. |
+| `textTruncation: ENDING` | One line without a hard break uses `overflow: hidden; text-overflow: ellipsis; white-space: pre`. Other line limits use `-webkit-line-clamp` on the inner `content.text_clamp` span and keep the node's box dimensions. |
 | padding or border | `box-sizing: border-box` (Figma sizes include both) |
 
 Lengths are `px` with at most three decimals; a bound value with a CSS
@@ -3069,7 +3075,8 @@ renders and fills — through a running serve's socket when one answers
 (the shared owner holds the store), else from the store opened directly,
 like `figmog images`: cache hits cost nothing, misses spend Figma API
 budget and need a token. `assets` writes into the project, so it doesn't
-take `--db`. The asset transfer uses the local socket's output budget.
+take `--db`. The file worker streams one asset at a time through bounded
+socket frames and waits for the writer before queuing each next chunk.
 The MCP inline preview retains its per-image size limit. An icon request
 fetches renders, and an image root request fetches fills.
 
