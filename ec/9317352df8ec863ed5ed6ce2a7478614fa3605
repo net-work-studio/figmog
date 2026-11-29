@@ -1,0 +1,39 @@
+src/images.rs
+  s_077706d087ee65::t_250d7a4702ce76 3008-3031,3034-3048,3053-3057,3064-3077
+  s_077706d087ee65::t_6a8870ea9e5216 1210,1224-1236,1247-1251,1253-1257,1259-1261,1264-1265,1269-1291
+  s_077706d087ee65::t_1e9b9816c6fb89 3290,3295,3300,3324,3330
+  s_077706d087ee65::t_6c99449a955198 48,430,484-521,940-944,949-950,1004,1017-1030,1032-1048,1099,1101,1103
+  s_077706d087ee65::t_437b41d572b909 945-948,1211-1223,3032-3033,3049-3052,3058-3063
+  s_077706d087ee65::t_cdf3b2048318ea 3007
+docs/SPEC.md
+  s_077706d087ee65::t_4c039860aaca76 3218-3220,3237,3281-3284
+  s_077706d087ee65::t_21011533eff6fc 2012-2014
+packages/react/test/fixtures/https/localhost-key.pem
+  s_077706d087ee65::t_a898d3a23c9a6f 1-5
+packages/react/test/fixtures/https/localhost-cert.pem
+  s_077706d087ee65::t_a898d3a23c9a6f 1-12
+packages/react/test/plugin.test.ts
+  s_077706d087ee65::t_9dff891dc4778a 7,10,19,78,81-100,147,230,232-265,270-274,301-309
+  s_077706d087ee65::t_05757e0ae40f48 231,266-269
+  s_077706d087ee65::t_18e36ebcae3c56 310
+packages/react/src/bridge.ts
+  s_077706d087ee65::t_bdba971b9c85b4 7,19,95,100-105,121-122,177,184-185,189
+packages/react/src/vite.ts
+  s_077706d087ee65::t_bdba971b9c85b4 9-11,141-142
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ec9317352df8ec863ed5ed6ce2a7478614fa3605",
+  "prompts": {},
+  "sessions": {
+    "s_077706d087ee65": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a226f8-f8cf-7993-a33a-87ea38b4f31b",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "az3ta <24527778+az3ta@users.noreply.github.com>"
+    }
+  }
+}
