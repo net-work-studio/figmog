@@ -1,0 +1,39 @@
+src/serve/output.rs
+  s_d7d876ff9281e1::t_9a536fc093843f 15-16,91-92,96-97,102-131,134-137,142-143,145-148,154-156,164,176,180,195-198,201,203-205,219-220,310,312-320
+  s_d7d876ff9281e1::t_ce31eea9021ee3 513-515
+  s_d7d876ff9281e1::t_a694a7bce40c56 653-666,672,683
+src/serve/asset_stream.rs
+  s_d7d876ff9281e1::t_521889281c921b 1-61
+src/sessions.rs
+  s_d7d876ff9281e1::t_ce31eea9021ee3 1449-1454
+  s_d7d876ff9281e1::t_4c51f6ec18c6a9 9,11,49-51,59,64-68,1369,1383-1392,1395-1398,1414,1418,1434,1436,1447-1448,1455
+  s_d7d876ff9281e1::t_dc2ebb6aff36a0 1393-1394
+src/serve.rs
+  s_d7d876ff9281e1::t_4c8f41139f7e90 999-1001
+  s_d7d876ff9281e1::t_d85b39ad0a2b68 991-994,1009-1011
+  s_d7d876ff9281e1::t_47770f5e5036c8 64,726-727,769-776,981-988,1105,1107,1109,1111,1339,1447-1452,2069-2071
+  s_d7d876ff9281e1::t_d22957320404e4 989-990,995-998
+docs/SPEC.md
+  s_d7d876ff9281e1::t_25b260815481df 3078-3082
+src/cli/socket.rs
+  s_d7d876ff9281e1::t_c718741653a5c9 227-229,373,446,452,461,474,502,516
+  s_d7d876ff9281e1::t_ce31eea9021ee3 230
+tests/owner.rs
+  s_d7d876ff9281e1::t_7a9bccaf0ecdde 1775-1821
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "cbd9c2ac15d25daed16c1ae915a7b2bbe60ad106",
+  "prompts": {},
+  "sessions": {
+    "s_d7d876ff9281e1": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a226f8-a756-7372-8e5a-7b867790b27e",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "az3ta <24527778+az3ta@users.noreply.github.com>"
+    }
+  }
+}
