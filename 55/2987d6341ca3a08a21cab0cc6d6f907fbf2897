@@ -1,0 +1,25 @@
+packages/react/src/target.ts
+  s_077706d087ee65::t_e6b7e07544e99c 134-142,146,150-167
+docs/SPEC.md
+  s_077706d087ee65::t_8feaef546ca05f 3277-3279
+packages/react/README.md
+  s_077706d087ee65::t_6fd805bb8512d1 127-128
+packages/react/test/target.test.ts
+  s_077706d087ee65::t_37be08585dbc11 5,110-135
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "552987d6341ca3a08a21cab0cc6d6f907fbf2897",
+  "prompts": {},
+  "sessions": {
+    "s_077706d087ee65": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a226f8-f8cf-7993-a33a-87ea38b4f31b",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "az3ta <24527778+az3ta@users.noreply.github.com>"
+    }
+  }
+}
