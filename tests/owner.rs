@@ -1666,42 +1666,6 @@ fn assets_export_routes_through_the_owner_and_the_relay_passes_the_manifest() {
     relay.initialize();
     let owner = discovery(repo.path()).expect("the owner is running");
 
-    // On the wire, neither the batch nor even an individual large fill is
-    // one frame. A second client can read while this client pauses its stream.
-    let mut socket =
-        std::os::unix::net::UnixStream::connect(owner["socket"].as_str().unwrap()).unwrap();
-    socket.set_read_timeout(Some(TIMEOUT)).unwrap();
-    writeln!(socket, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-        "name": "figmog_internal_asset_stream", "arguments": {"ids": ["1:1"], "renders": false, "file": KEY}
-    }})).unwrap();
-    let mut reader = BufReader::new(socket);
-    let mut parts = Vec::new();
-    loop {
-        let mut line = String::new();
-        assert!(reader.read_line(&mut line).unwrap() > 0);
-        assert!(
-            line.len() <= 700 * 1024,
-            "oversized asset frame: {}",
-            line.len()
-        );
-        let message: Value = serde_json::from_str(&line).unwrap();
-        if message["id"] == 1 {
-            assert_eq!(
-                message["result"]["content"][0]["text"],
-                r#"{"streamed":true}"#
-            );
-            break;
-        }
-        assert_eq!(message["method"], "notifications/figmog/asset-part");
-        if parts.is_empty() {
-            relay
-                .call("figmog_node", json!({"id": "1:1", "file": KEY}))
-                .unwrap();
-        }
-        parts.push(message["params"]["subject"].as_str().unwrap().to_string());
-    }
-    assert_eq!(parts, ["feed01", "feed01", "feed02", "feed02", "feed02"]);
-
     let out = common::command()
         .args([
             "assets",
@@ -1808,6 +1772,53 @@ fn assets_export_routes_through_the_owner_and_the_relay_passes_the_manifest() {
         .assert()
         .success();
     assert_eq!(fake.image_requests.load(Ordering::SeqCst), 0);
+    let mut next = fake.state.lock().unwrap().1.clone();
+    next["version"] = json!("101");
+    let saved = repo.path().join("saved-next.json");
+    std::fs::write(&saved, serde_json::to_vec(&next).unwrap()).unwrap();
+
+    // Pause the stream after its first chunk. A fresh pull must be able
+    // to publish the next version of this mirror before we drain the rest.
+    let mut socket =
+        std::os::unix::net::UnixStream::connect(owner["socket"].as_str().unwrap()).unwrap();
+    socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+    writeln!(socket, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "figmog_internal_asset_stream", "arguments": {"ids": ["1:1"], "renders": false, "file": KEY}
+    }})).unwrap();
+    let mut reader = BufReader::new(socket);
+    let mut parts = Vec::new();
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        assert!(
+            line.len() <= 700 * 1024,
+            "oversized asset frame: {}",
+            line.len()
+        );
+        let message: Value = serde_json::from_str(&line).unwrap();
+        if message["id"] == 1 {
+            assert_eq!(
+                message["result"]["content"][0]["text"],
+                r#"{"streamed":true}"#
+            );
+            break;
+        }
+        assert_eq!(message["method"], "notifications/figmog/asset-part");
+        if parts.is_empty() {
+            common::command()
+                .args(["pull", KEY, "--fresh", "--from-file"])
+                .arg(&saved)
+                .current_dir(repo.path())
+                .timeout(Duration::from_secs(12))
+                .assert()
+                .success();
+            let status = relay.call("figmog_status", json!({"file": KEY})).unwrap();
+            assert_eq!(status["version"], "101");
+        }
+        parts.push(message["params"]["subject"].as_str().unwrap().to_string());
+    }
+    assert_eq!(parts, ["feed01", "feed01", "feed02", "feed02", "feed02"]);
+
     relay.finish();
 }
 

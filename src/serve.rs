@@ -61,6 +61,7 @@ use crate::mcp::{self, PendingCall, Reply, ToolErrorMode, ToolOutput};
 use crate::proxy;
 use crate::sessions::{self, SessionManager, StoreRoot};
 
+pub(crate) mod asset_stream;
 mod background;
 mod desktop;
 mod output;
@@ -722,6 +723,8 @@ enum Answer {
     /// A complete newline-terminated response frame, framed and
     /// serialized off the loop by a read worker.
     Frame(String),
+    /// An asset transfer staged independently of the socket writer.
+    Asset(std::fs::File),
 }
 
 /// A deferred tool call's result, sent to the main loop's completion
@@ -762,6 +765,14 @@ impl DeferredReply {
 
     fn send_frame(mut self, frame: String) {
         self.answer(Answer::Frame(frame), false);
+    }
+
+    fn send_asset(mut self, result: Result<std::fs::File, String>) {
+        let answer = match result {
+            Ok(spool) => Answer::Asset(spool),
+            Err(error) => Answer::Output(Err(error)),
+        };
+        self.answer(answer, false);
     }
 }
 
@@ -967,7 +978,27 @@ fn frame(response: &Value) -> String {
     frame
 }
 
-/// The response frame for a deferred call's answer.
+/// Queue a deferred response, including any asset spool it owns.
+fn deliver_answer(
+    to: ReplyTo,
+    answer: Answer,
+    call: PendingCall,
+    registry: &ConnRegistry,
+    stdio: &StdioWriter,
+) -> bool {
+    match (to, answer) {
+        (ReplyTo::Socket(conn_id), Answer::Asset(spool)) => {
+            let end = answer_frame(
+                Answer::Output(Ok(ToolOutput::Json(serde_json::json!({"streamed": true})))),
+                call,
+            );
+            registry.send_asset(conn_id, spool, end);
+            true
+        }
+        (to, answer) => deliver(to, answer_frame(answer, call), registry, stdio),
+    }
+}
+
 fn answer_frame(answer: Answer, call: PendingCall) -> String {
     match answer {
         Answer::Frame(frame) => frame,
@@ -975,6 +1006,9 @@ fn answer_frame(answer: Answer, call: PendingCall) -> String {
             protocol_error_frame(&call, -32002, &error)
         }
         Answer::Output(output) => frame(&crate::deep_json::OwnedValue(call.finish(output))),
+        Answer::Asset(_) => frame(&crate::deep_json::OwnedValue(call.finish(Err(
+            "asset transfers require a direct socket connection".into(),
+        )))),
     }
 }
 
@@ -1068,13 +1102,13 @@ fn drain_on_exit(
             continue;
         };
         // No poll expedite: the server is exiting.
-        let frame = match done.answer {
+        let answer = match done.answer {
             Answer::Output(Err(error)) if error == sessions::WRITE_NOT_STARTED => {
-                not_accepted_frame(&call, &error)
+                Answer::Frame(not_accepted_frame(&call, &error))
             }
-            answer => answer_frame(answer, call),
+            answer => answer,
         };
-        if !deliver(to, frame, registry, stdio) {
+        if !deliver_answer(to, answer, call, registry, stdio) {
             return;
         }
     }
@@ -1302,7 +1336,7 @@ fn request_loop(
                 continue;
             };
             let answer = apply_done(manager, no_watch, interval_dur, &mut watch.next_round, done);
-            if !deliver(to, answer_frame(answer, call), registry, stdio) {
+            if !deliver_answer(to, answer, call, registry, stdio) {
                 return LoopExit::StdoutGone;
             }
         }
@@ -1410,17 +1444,12 @@ fn request_loop(
                         "too many pending requests on this connection (limit {MAX_PENDING_PER_REQUESTER}); wait for responses before sending more"
                     ));
                 }
-                let asset_socket = if name == ASSET_STREAM {
-                    if pending_count != 0 {
-                        return Err("asset transfers require an idle socket connection".into());
-                    }
-                    match to {
-                        ReplyTo::Socket(id) if !relay_conn => Some((id, registry.clone())),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
+                if name == ASSET_STREAM
+                    && let ReplyTo::Socket(id) = to
+                    && (pending_count != 0 || registry.has_asset_stream(id))
+                {
+                    return Err("asset transfers require an idle socket connection".into());
+                }
                 handle_tool_call(
                     manager,
                     offload,
@@ -1429,7 +1458,6 @@ fn request_loop(
                     interval_dur,
                     name,
                     args,
-                    asset_socket,
                     if matches!(to, ReplyTo::Stdio) || relay_conn {
                         sessions::SessionResolution::AutoOpen
                     } else {
@@ -1832,39 +1860,6 @@ fn file_mismatch_note(msg: String, explicit_key: Option<&str>, url_key: Option<&
 /// Full asset payloads and one kind of image, for `assets export` on the
 /// local control socket. The MCP preview tool remains separately capped.
 pub(crate) const ASSET_STREAM: &str = "figmog_internal_asset_stream";
-pub(crate) const ASSET_PART: &str = "notifications/figmog/asset-part";
-pub(crate) const ASSET_CHUNK_BYTES: usize = 512 * 1024;
-
-fn stream_asset(
-    registry: &ConnRegistry,
-    id: u64,
-    item: crate::images::ImageItem,
-) -> Result<(), String> {
-    let send = |params| {
-        registry
-            .send_stream_part(
-                id,
-                frame(&serde_json::json!({
-                    "jsonrpc": "2.0", "method": ASSET_PART, "params": params,
-                })),
-            )
-            .then_some(())
-            .ok_or_else(|| "asset transfer's socket closed".to_string())
-    };
-    if let Some(error) = item.error {
-        return send(serde_json::json!({"subject": item.subject, "error": error}));
-    }
-    if item.bytes.is_empty() {
-        return send(serde_json::json!({"subject": item.subject, "data": ""}));
-    }
-    for chunk in item.bytes.chunks(ASSET_CHUNK_BYTES) {
-        send(
-            serde_json::json!({"subject": item.subject, "data": crate::images::base64_encode(chunk)}),
-        )?;
-    }
-    Ok(())
-}
-
 struct ImageArgs {
     ids: Vec<String>,
     format: String,
@@ -1909,7 +1904,6 @@ fn handle_tool_call(
     interval: Duration,
     name: &str,
     args: &Value,
-    asset_socket: Option<(u64, ConnRegistry)>,
     resolution: sessions::SessionResolution,
 ) -> Result<ToolOutput, String> {
     // Reject disconnected requests before any store open, pull, or upstream
@@ -2067,23 +2061,14 @@ fn handle_tool_call(
                 (true, false) => Selection::Both,
             };
             if asset_images {
-                let (id, registry) =
-                    asset_socket.ok_or("asset transfers require a direct socket connection")?;
                 session.deliver_images(
                     &images.ids,
                     &images.format,
                     images.scale,
                     selection,
-                    sessions::ImageDelivery::Stream {
-                        emit: Box::new(move |item| stream_asset(&registry, id, item)),
-                        finish: Box::new(move |result| {
-                            reply.send(
-                                result.map(|()| {
-                                    ToolOutput::Json(serde_json::json!({"streamed": true}))
-                                }),
-                                false,
-                            );
-                        }),
+                    sessions::ImageDelivery::Spool {
+                        cancelled: cancel.clone(),
+                        reply: Box::new(move |result| reply.send_asset(result)),
                     },
                 )?;
                 return Ok(ToolOutput::Deferred(token));

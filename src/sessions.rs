@@ -6,7 +6,9 @@
 //! cannot acknowledge a fetch that preceded it.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::fs::File;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -44,9 +46,9 @@ pub(crate) type ImageReply = Box<dyn FnOnce(Result<Vec<crate::images::ImageItem>
 
 pub(crate) enum ImageDelivery {
     Collect(ImageReply),
-    Stream {
-        emit: Box<dyn FnMut(crate::images::ImageItem) -> Result<(), String> + Send>,
-        finish: Box<dyn FnOnce(Result<(), String>) + Send>,
+    Spool {
+        cancelled: Arc<AtomicBool>,
+        reply: Box<dyn FnOnce(Result<File, String>) + Send>,
     },
 }
 
@@ -54,9 +56,14 @@ impl ImageDelivery {
     fn fail(self, error: String) {
         match self {
             Self::Collect(reply) => reply(Err(error)),
-            Self::Stream { finish, .. } => finish(Err(error)),
+            Self::Spool { reply, .. } => reply(Err(error)),
         }
     }
+}
+
+enum ImagePayload {
+    Items(Vec<crate::images::ImageItem>),
+    Spool(File),
 }
 
 /// One accepted image request, waiting for (or running on) the worker.
@@ -1359,7 +1366,7 @@ fn open_session_inner(
                     format,
                     scale,
                     selection,
-                    mut delivery,
+                    delivery,
                 }) => {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let node_ids = crate::images::normalize_ids(&ids);
@@ -1373,7 +1380,22 @@ fn open_session_inner(
                         let file = network_key.as_deref();
                         let download = &crate::api::download_bytes;
                         let scale_milli = images::scale_milli(scale);
-                        if let ImageDelivery::Stream { emit, .. } = &mut delivery {
+                        if let ImageDelivery::Spool { cancelled, .. } = &delivery {
+                            let check_client = || {
+                                if cancelled.load(Ordering::Relaxed) {
+                                    Err("asset transfer's socket closed".to_string())
+                                } else {
+                                    Ok(())
+                                }
+                            };
+                            let spool_error = |error| format!("preparing asset transfer: {error}");
+                            check_client()?;
+                            let mut spool = crate::serve::asset_stream::Spool::create(&path)
+                                .map_err(spool_error)?;
+                            let emit = &mut |item| {
+                                check_client()?;
+                                spool.append(item).map_err(spool_error)
+                            };
                             let misses = st.rtx(
                                 |(_, ((nodes, ..), _, _, _, _, _, meta, _, _, images, pins, _))| {
                                     images::scan_with(
@@ -1389,10 +1411,11 @@ fn open_session_inner(
                                     )
                                 },
                             )?;
+                            check_client()?;
                             images::resolve_with(
                                 &mut st, misses, api, download, file, &format, scale, emit,
                             )?;
-                            return Ok(Vec::new());
+                            return spool.finish().map(ImagePayload::Spool).map_err(spool_error);
                         }
                         let scanned = st.rtx(
                             |(_, ((nodes, ..), _, _, _, _, _, meta, _, _, images, pins, _))| {
@@ -1408,9 +1431,9 @@ fn open_session_inner(
                                 )
                             },
                         );
-                        Ok(images::resolve(
+                        Ok(ImagePayload::Items(images::resolve(
                             &mut st, scanned, api, download, file, render_ids, &format, scale,
-                        ))
+                        )))
                     }))
                     .unwrap_or_else(|_| {
                         Err(
@@ -1421,9 +1444,15 @@ fn open_session_inner(
                     // Free the worker before answering, so a follow-up
                     // request is never refused by a stale busy flag.
                     let stop = done.send(Completion::Images).is_err();
-                    match delivery {
-                        ImageDelivery::Collect(reply) => reply(result),
-                        ImageDelivery::Stream { finish, .. } => finish(result.map(|_| ())),
+                    match (delivery, result) {
+                        (delivery, Err(error)) => delivery.fail(error),
+                        (ImageDelivery::Collect(reply), Ok(ImagePayload::Items(items))) => {
+                            reply(Ok(items))
+                        }
+                        (ImageDelivery::Spool { reply, .. }, Ok(ImagePayload::Spool(file))) => {
+                            reply(Ok(file))
+                        }
+                        _ => unreachable!("image worker prepared the requested delivery"),
                     }
                     if stop {
                         break;

@@ -542,7 +542,6 @@ fn begin(
             Duration::ZERO,
             name,
             args,
-            None,
             sessions::SessionResolution::AutoOpen,
         )
     });

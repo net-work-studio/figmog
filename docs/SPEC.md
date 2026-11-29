@@ -3075,8 +3075,11 @@ renders and fills — through a running serve's socket when one answers
 (the shared owner holds the store), else from the store opened directly,
 like `figmog images`: cache hits cost nothing, misses spend Figma API
 budget and need a token. `assets` writes into the project, so it doesn't
-take `--db`. The file worker streams one asset at a time through bounded
-socket frames and waits for the writer before queuing each next chunk.
+take `--db`. The file worker stages bounded frames in an unlinked spool
+and releases the mirror before delivery. The socket writer sends the spool
+in chunks under one response deadline, so a slow client does not delay
+pulls or imports on that mirror. The spool uses temporary disk space
+proportional to the export.
 The MCP inline preview retains its per-image size limit. An icon request
 fetches renders, and an image root request fetches fills.
 

@@ -52,7 +52,6 @@ fn cancelled_socket_calls_cannot_open_sync_or_forward() {
             Duration::ZERO,
             name,
             &json!({"file": "NEW1234567890"}),
-            None,
             sessions::SessionResolution::AutoOpen,
         );
         assert!(matches!(result, Err(error) if error.contains("cancelled")));
@@ -196,7 +195,6 @@ fn call_and_wait(
             interval,
             name,
             args,
-            None,
             sessions::SessionResolution::AutoOpen,
         )
     });
@@ -1817,7 +1815,6 @@ fn reads_of_missing_files_do_not_initialize_a_store() {
             Duration::ZERO,
             name,
             &json!({"file": missing}),
-            None,
             sessions::SessionResolution::ExistingOnly,
         );
         assert!(matches!(result, Err(message) if message.contains("no mirror here")));
@@ -1923,7 +1920,6 @@ fn routed_write_rejects_a_different_store_before_admission() {
         Duration::ZERO,
         crate::serve::writes::PULL,
         &json!({"file": "ABC1234567890", "db": h._dir.path().join("other/db"), "from_file": fixture("2")}),
-        None,
         sessions::SessionResolution::ExistingOnly,
     );
     assert!(
