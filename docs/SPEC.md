@@ -3274,7 +3274,9 @@ to stay on the base URL's origin. It captures the target at the v1 contract
 viewports (1440×900 and 390×844, light), staging `<target>-<W>x<H>.png` and
 its capture manifest in a temporary directory. After all viewports succeed,
 it publishes or reuses a directory named by the digest of the capture
-manifests, which include the PNG hashes. It then atomically replaces
+manifests, which include the PNG hashes. When reusing a directory, it
+atomically restores missing or damaged artifacts from staging and verifies
+their contents. It then atomically replaces
 `<target>.target.json`. Artifact paths in the summary are relative to that
 file. The locator must match exactly one element (`SelectorMatchError`,
 exit 1).

@@ -2,7 +2,7 @@
 // loop, driven by a target manifest with explicit locators.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, type RequestListener } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -107,6 +107,32 @@ describe("target manifest", () => {
 });
 
 describe("captureTarget", () => {
+  test("repairs missing and damaged artifacts when recapturing the same generation", async () => {
+    const outDir = join(work, "repair");
+    const options = { baseUrl: origin, manifest, outDir, target: "card", viewports: [{ width: 390, height: 844 }] };
+    const first = await captureTarget(options);
+    const original = first.captures[0];
+    assert.ok(original);
+    const summary = await readFile(first.summaryPath, "utf8");
+    const png = await readFile(original.pngPath);
+    const captureManifest = await readFile(original.manifestPath);
+    const manifestInode = (await stat(original.manifestPath)).ino;
+    const files = (await readdir(outDir, { recursive: true })).sort();
+
+    await rm(original.pngPath);
+    assert.deepEqual(await captureTarget(options), first);
+    assert.deepEqual(await readFile(original.pngPath), png);
+    assert.equal((await stat(original.manifestPath)).ino, manifestInode);
+
+    await writeFile(original.pngPath, png.subarray(0, 8));
+    await writeFile(original.manifestPath, "{}");
+    assert.deepEqual(await captureTarget(options), first);
+    assert.deepEqual(await readFile(original.pngPath), png);
+    assert.deepEqual(await readFile(original.manifestPath), captureManifest);
+    assert.equal(await readFile(first.summaryPath, "utf8"), summary);
+    assert.deepEqual((await readdir(outDir, { recursive: true })).sort(), files);
+  });
+
   test("reuses identical evidence and publishes a new generation only when captures change", async (t) => {
     let label = "Original card";
     const dev = await serve(t, (_request, response) => {

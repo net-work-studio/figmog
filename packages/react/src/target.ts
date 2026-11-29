@@ -131,20 +131,40 @@ export interface TargetResult {
   summaryPath: string;
 }
 
+async function artifactMatches(path: string, digest: string): Promise<boolean> {
+  try {
+    return sha256(await readFile(path)) === digest;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 async function publishGeneration(stagedDir: string, generationDir: string, captures: readonly TargetCapture[]): Promise<void> {
   try {
     await rename(stagedDir, generationDir);
+    return;
   } catch (error) {
     const existing = await lstat(generationDir).catch(() => undefined);
     if (!existing?.isDirectory()) throw error;
-    // Another run already published this generation. Verify its artifacts
-    // before pointing the summary at them.
-    for (const { manifest, manifestPath, pngPath } of captures) {
-      const savedManifest = await readFile(manifestPath, "utf8");
-      if (savedManifest !== stableJson(manifest)
-        || sha256(await readFile(pngPath)) !== manifest.image.sha256) {
-        throw new Error(`capture generation ${JSON.stringify(generationDir)} contains different artifacts`);
-      }
+  }
+  const artifacts = captures.flatMap(({ manifest, manifestPath, pngPath }) => [
+    { path: pngPath, digest: manifest.image.sha256 },
+    { path: manifestPath, digest: sha256(Buffer.from(stableJson(manifest))) },
+  ]);
+  let repaired = false;
+  for (const { path, digest } of artifacts) {
+    if (!await artifactMatches(path, digest)) {
+      // Staging and the generation share a filesystem, so readers see
+      // the complete replacement at the same path after the rename.
+      await rename(join(stagedDir, basename(path)), path);
+      repaired = true;
+    }
+  }
+  if (!repaired) return;
+  for (const { path, digest } of artifacts) {
+    if (!await artifactMatches(path, digest)) {
+      throw new Error(`capture artifact ${JSON.stringify(path)} does not match the generation`);
     }
   }
 }
