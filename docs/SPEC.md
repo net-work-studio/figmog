@@ -1373,8 +1373,10 @@ mode-identity or `collection_id` fields is reported as an error asking to restar
 Authoritative `vars` rows also carry `collection_id` (additive JSON).
 
 **Settings.** In a project, the token file is `[stack] tokens`, the format
-`[tokens] format` and the mode mapping `[tokens.modes]` (§16);
-`--format` replaces the format and each `--mode` one mapping. With `--db`
+`[tokens] format` and the mode mapping `[tokens.modes]` (§16).
+The exporter resolves mode names and IDs before applying precedence.
+Local settings override committed settings, and repeated `--mode` flags
+apply last in command-line order. `--format` replaces the configured format. With `--db`
 there is no project: defaults apply, `export` writes to stdout unless
 `--out` names a file, and `diff`/`check` need `--file`.
 
@@ -2307,9 +2309,13 @@ It does not take `--db`. Steps, in order, each idempotent:
 Output: `{project_root, config: {path, status: created|updated|unchanged,
 added_tables}, files: {default, library}, stack: {framework, styling,
 tokens, source: {framework, styling}}, token, gitignore: {updated},
-migrated, mcp: {path, status: added|updated|kept|unchanged, server},
-agents: {path, status: created|appended|updated|unchanged}, pull:
-{skipped, file?, churn?}}`. `files` and `stack` — and the `AGENTS.md`
+migrated, migration_failed, mcp: {path, status: added|updated|kept|unchanged} | null,
+agents: {path, status: created|appended|updated|unchanged} | null, pull:
+{skipped, reason?, file?, churn?}}`. Failed migrations are reported by
+file and make `init` exit 1. MCP registration, agent instructions, and
+the first pull are skipped until the mirrors are ready.
+
+`files` and `stack` — and the `AGENTS.md`
 block — come from `figmog.toml` alone: machine-local overrides in
 `figmog.local.toml` are never committed. A rerun with the same flags
 rewrites no file.
@@ -2613,7 +2619,7 @@ Per node, from the parent's layout and its own:
 | opacity | `opacity` |
 | typography | `font-family` (quoted), `font-size`, `font-weight`, `line-height` (`normal` for auto), `letter-spacing`, `font-style: italic`, `text-align`, `text-transform` / `font-variant-caps`, `text-decoration-line` |
 | text | `white-space: pre-wrap` (Figma keeps newlines and runs of spaces); `textAutoResize: WIDTH_AND_HEIGHT` → `pre`; `HEIGHT` and `NONE` follow from the sizing |
-| `textTruncation: ENDING` | One line without a hard break uses `overflow: hidden; text-overflow: ellipsis; white-space: pre`. One line with a hard break uses `-webkit-line-clamp: 1` and clips paint below the first line while preserving the box height. A larger `maxLines` uses `-webkit-line-clamp`. |
+| `textTruncation: ENDING` | One line without a hard break uses `overflow: hidden; text-overflow: ellipsis; white-space: pre`. Clamped text uses `-webkit-line-clamp` and clips paint below the line limit while preserving the box height. |
 | padding or border | `box-sizing: border-box` (Figma sizes include both) |
 
 Lengths are `px` with at most three decimals; a bound value with a CSS
@@ -3063,7 +3069,9 @@ renders and fills — through a running serve's socket when one answers
 (the shared owner holds the store), else from the store opened directly,
 like `figmog images`: cache hits cost nothing, misses spend Figma API
 budget and need a token. `assets` writes into the project, so it doesn't
-take `--db`.
+take `--db`. The asset transfer uses the local socket's output budget.
+The MCP inline preview retains its per-image size limit. An icon request
+fetches renders, and an image root request fetches fills.
 
 **Failures.** An icon or image that can't be exported (a failed fetch,
 an unusable name or SVG, a collision) is listed under `skipped` with the

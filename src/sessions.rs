@@ -47,8 +47,7 @@ struct ImageJob {
     ids: Vec<String>,
     format: String,
     scale: Option<f64>,
-    /// Render `ids` (`false`: only fetch their fill images, NWS-2952).
-    renders: bool,
+    selection: crate::images::Selection,
     reply: ImageReply,
 }
 
@@ -1073,7 +1072,7 @@ impl FileSession {
         ids: &[String],
         format: &str,
         scale: Option<f64>,
-        renders: bool,
+        selection: crate::images::Selection,
         reply: ImageReply,
     ) -> Result<(), String> {
         if !self.mirrored {
@@ -1098,7 +1097,7 @@ impl FileSession {
             ids: ids.to_vec(),
             format: format.to_string(),
             scale,
-            renders,
+            selection,
             reply,
         };
         if self.busy {
@@ -1332,12 +1331,17 @@ fn open_session_inner(
                     ids,
                     format,
                     scale,
-                    renders,
+                    selection,
                     reply,
                 }) => {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let node_ids = crate::images::normalize_ids(&ids);
-                        let render_ids: &[String] = if renders { &node_ids } else { &[] };
+                        use crate::images::Selection;
+                        let (render_ids, fill_ids): (&[String], &[String]) = match selection {
+                            Selection::Both => (&node_ids, &node_ids),
+                            Selection::Renders => (&node_ids, &[]),
+                            Selection::Fills => (&[], &node_ids),
+                        };
                         let scanned = st.rtx(
                             |(_, ((nodes, ..), _, _, _, _, _, meta, _, _, images, pins, _))| {
                                 crate::images::scan_split(
@@ -1346,7 +1350,7 @@ fn open_session_inner(
                                     &images,
                                     &pins,
                                     render_ids,
-                                    &node_ids,
+                                    fill_ids,
                                     &format,
                                     crate::images::scale_milli(scale),
                                 )

@@ -643,7 +643,10 @@ impl Relay {
             .as_str()
             .unwrap_or_default()
             .to_string();
-        if crate::serve::writes::is_internal(&name) || !crate::proxy::is_local_tool(&name) {
+        if crate::serve::writes::is_internal(&name)
+            || name == super::ASSET_IMAGES
+            || !crate::proxy::is_local_tool(&name)
+        {
             return Ok(());
         }
         // `figmog_spec` names tokens as this project's token file does

@@ -90,7 +90,7 @@ impl RenderArgs {
         opts.format = format;
         for arg in &self.modes {
             let (key, selector) = parse_mode_arg(arg)?;
-            opts.modes.insert(key, selector);
+            opts.mode_overrides.push((key, selector));
         }
         Ok(opts)
     }

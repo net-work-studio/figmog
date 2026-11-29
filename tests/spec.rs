@@ -379,6 +379,10 @@ fn edge_cases_spec() {
     assert_eq!(node("2:31")["css"]["white-space"], "pre");
     assert_eq!(node("2:34")["css"]["text-overflow"], "ellipsis");
     assert_eq!(node("2:35")["css"]["-webkit-line-clamp"], "2");
+    assert_eq!(
+        node("2:35")["css"]["clip-path"],
+        "inset(0 0 max(0px, calc(100% - 2lh)) 0)"
+    );
     let runs = &node("2:33")["content"]["runs"];
     assert_eq!(runs[1]["text"], "42");
     assert_eq!(

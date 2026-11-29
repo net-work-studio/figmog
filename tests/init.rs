@@ -332,6 +332,55 @@ fn init_takes_a_new_react_tailwind_repo_to_a_mirror_and_mcp_server() {
     wait_owner_gone(repo.path());
 }
 
+#[test]
+fn init_reports_conflicting_mirrors_even_when_pull_is_disabled() {
+    let repo = react_tailwind_repo();
+    let root = repo.path();
+    let legacy = root.join(".figmog").join(KEY).join("db");
+    let shared = mirror(root, KEY);
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+
+    let out = common::command()
+        .current_dir(root)
+        .args(["init", "--file", KEY, "--no-pull"])
+        .assert()
+        .failure()
+        .code(1);
+    let report: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(report["migrated"], json!([]));
+    assert_eq!(report["migration_failed"][0]["file"], KEY);
+    assert!(report["migration_failed"][0]["error"].is_string());
+    assert!(report["mcp"].is_null() && report["agents"].is_null());
+    assert_eq!(report["pull"]["skipped"], true);
+    assert!(legacy.is_dir() && shared.is_dir());
+}
+
+#[test]
+fn init_does_not_report_values_from_a_kept_mcp_registration() {
+    let repo = react_tailwind_repo();
+    let root = repo.path();
+    let path = root.join(".mcp.json");
+    let input = r#"{"mcpServers":{"figmog":{"command":"figmog","args":["serve"],"env":{"FIGMA_TOKEN":"synthetic-private-marker"}}}}"#;
+    std::fs::write(&path, input).unwrap();
+
+    let out = common::command()
+        .current_dir(root)
+        .args(["init", "--file", KEY, "--no-pull"])
+        .assert()
+        .success();
+    let output = out.get_output();
+    for bytes in [&output.stdout, &output.stderr] {
+        assert!(!String::from_utf8_lossy(bytes).contains("synthetic-private-marker"));
+    }
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["mcp"],
+        json!({"path": std::fs::canonicalize(&path).unwrap(), "status": "kept"})
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), input);
+}
+
 /// Review findings 1 and 2: figmog.local.toml overrides steer the first
 /// pull (to the file every later read uses) but never reach what init
 /// commits (AGENTS.md) or reports as the stack.

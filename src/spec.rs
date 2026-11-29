@@ -2297,10 +2297,13 @@ impl Cx<'_> {
                 css.lit("-webkit-line-clamp", lines.to_string());
                 if lines == 1 {
                     css.lit("white-space", "pre-wrap");
-                    // An explicit box height can leave the clamped lines
-                    // visible. Clip their paint without shrinking the box.
-                    css.lit("clip-path", "inset(0 0 max(0px, calc(100% - 1lh)) 0)");
                 }
+                // An explicit box height can leave clamped lines visible.
+                // Clip their paint without shrinking the box.
+                css.lit(
+                    "clip-path",
+                    format!("inset(0 0 max(0px, calc(100% - {lines}lh)) 0)"),
+                );
             } else {
                 css.lit("text-overflow", "ellipsis");
                 css.lit("white-space", "pre");

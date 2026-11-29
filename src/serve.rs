@@ -1545,7 +1545,7 @@ impl<F: FnMut(&str, &Value) -> Result<ToolOutput, String>> mcp::ToolHandler for 
     }
 
     fn accepts_hidden(&self, name: &str) -> bool {
-        self.socket && writes::is_internal(name)
+        self.socket && (writes::is_internal(name) || name == ASSET_IMAGES)
     }
 }
 
@@ -1816,6 +1816,10 @@ fn file_mismatch_note(msg: String, explicit_key: Option<&str>, url_key: Option<&
     }
 }
 
+/// Full asset payloads and one kind of image, for `assets export` on the
+/// local control socket. The MCP preview tool remains separately capped.
+pub(crate) const ASSET_IMAGES: &str = "figmog_internal_asset_images";
+
 struct ImageArgs {
     ids: Vec<String>,
     format: String,
@@ -1874,7 +1878,8 @@ fn handle_tool_call(
         // shared dispatcher against the selected published view below.
         dispatch::ReadCommand::from_tool_args(name, args)?;
     }
-    let image_args = (name == "figmog_images")
+    let asset_images = name == ASSET_IMAGES;
+    let image_args = (name == "figmog_images" || asset_images)
         .then(|| ImageArgs::parse(args))
         .transpose()?;
     if name == "figmog_files" {
@@ -2009,14 +2014,25 @@ fn handle_tool_call(
             // Once ready, the file's worker scans, fetches and caches;
             // the response is delivered when it finishes.
             let (token, reply) = offload.reply();
+            use crate::images::{self, Selection};
+            let selection = match (images.renders, asset_images) {
+                (false, _) => Selection::Fills,
+                (true, true) => Selection::Renders,
+                (true, false) => Selection::Both,
+            };
             session.images(
                 &images.ids,
                 &images.format,
                 images.scale,
-                images.renders,
+                selection,
                 Box::new(move |result| {
-                    let output =
-                        result.map(|items| ToolOutput::Raw(crate::images::to_mcp_content(&items)));
+                    let output = result.map(|items| {
+                        ToolOutput::Raw(if asset_images {
+                            images::to_asset_content(&items)
+                        } else {
+                            images::to_mcp_content(&items)
+                        })
+                    });
                     reply.send(output, false);
                 }),
             )?;

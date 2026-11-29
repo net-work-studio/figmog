@@ -89,6 +89,14 @@ const NO_FILE_KEY_MSG: &str = "image is not cached for this request and file ver
 /// byte length directly, which happens to equal the raw byte count.
 pub const CONTENT_SIZE_CAP: usize = 1_048_576;
 
+/// Which image sources a request needs from each node.
+#[derive(Clone, Copy)]
+pub(crate) enum Selection {
+    Both,
+    Renders,
+    Fills,
+}
+
 /// Deterministic hex key for one cached image row: FNV-1a 64 (same
 /// constants and separator discipline as `cache::cache_key`'s own doc
 /// comment, extended from two fields to four) over `kind`+NUL+`subject`+
@@ -682,6 +690,16 @@ fn mime_for(format: &str) -> &'static str {
 /// --out`. An error item gets neither — its manifest entry already
 /// carries the reason.
 pub fn to_mcp_content(items: &[ImageItem]) -> Value {
+    image_content(items, Some(CONTENT_SIZE_CAP))
+}
+
+/// The CLI gets the payload over its private socket, including bytes too
+/// large for an MCP client's inline preview.
+pub(crate) fn to_asset_content(items: &[ImageItem]) -> Value {
+    image_content(items, None)
+}
+
+fn image_content(items: &[ImageItem], cap: Option<usize>) -> Value {
     let manifest: Vec<Value> = items.iter().map(ImageItem::manifest_entry).collect();
     let mut content = vec![json!({
         "type": "text",
@@ -702,7 +720,7 @@ pub fn to_mcp_content(items: &[ImageItem]) -> Value {
         // item's block sits at the same position a payload block would).
         let mut block = if is_svg {
             let text = String::from_utf8_lossy(&item.bytes).into_owned();
-            if text.len() <= CONTENT_SIZE_CAP {
+            if cap.is_none_or(|cap| text.len() <= cap) {
                 serde_json::Map::from_iter([
                     ("type".to_string(), json!("text")),
                     ("text".to_string(), json!(text)),
@@ -713,7 +731,7 @@ pub fn to_mcp_content(items: &[ImageItem]) -> Value {
             }
         } else {
             let encoded = base64_encode(&item.bytes);
-            if encoded.len() <= CONTENT_SIZE_CAP {
+            if cap.is_none_or(|cap| encoded.len() <= cap) {
                 serde_json::Map::from_iter([
                     ("type".to_string(), json!("image")),
                     ("data".to_string(), json!(encoded)),

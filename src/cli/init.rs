@@ -321,14 +321,27 @@ pub(super) fn cmd_init(args: InitArgs, no_socket: bool) -> Result<Value, String>
     let ignored = super::gitignore::ignore_local_mirror(&root, true)?;
 
     // 5. Old mirrors to the shared root.
-    let migrated = super::migrate::cmd_migrate(&layout, None)?["migrated"].take();
+    let mut migration = super::migrate::cmd_migrate(&layout, None)?;
+    let migrated = migration["migrated"].take();
+    let migration_failed = migration["failed"].take();
+    let migration_incomplete = migration_failed
+        .as_array()
+        .is_some_and(|failed| !failed.is_empty());
 
     // 6. MCP registration; 7. AGENTS.md.
-    let mcp = register_mcp(&root, args.mcp_command.as_deref())?;
-    let agents = update_agents(&root, &settings)?;
+    let (mcp, agents) = if migration_incomplete {
+        (Value::Null, Value::Null)
+    } else {
+        (
+            register_mcp(&root, args.mcp_command.as_deref())?,
+            update_agents(&root, &settings)?,
+        )
+    };
 
     // 8. The first pull.
-    let pull = if args.no_pull {
+    let pull = if migration_incomplete {
+        json!({"skipped": true, "reason": "mirror migration failed"})
+    } else if args.no_pull {
         json!({"skipped": true})
     } else {
         let churn = super::pull::pull_for_init(&layout, &pull_key, args.from_file, no_socket)
@@ -358,6 +371,7 @@ pub(super) fn cmd_init(args: InitArgs, no_socket: bool) -> Result<Value, String>
         "token": token,
         "gitignore": {"updated": ignored},
         "migrated": migrated,
+        "migration_failed": migration_failed,
         "mcp": mcp,
         "agents": agents,
         "pull": pull,
@@ -510,16 +524,12 @@ fn register_mcp(root: &Path, command: Option<&str>) -> Result<Value, String> {
     };
     if matches!(status, "updated" | "added") {
         servers.insert(MCP_SERVER.to_string(), desired);
-    }
-    let server = servers[MCP_SERVER].clone();
-    if matches!(status, "updated" | "added") {
         let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
         write(&path, &format!("{text}\n"))?;
     }
     Ok(json!({
         "path": path.display().to_string(),
         "status": status,
-        "server": server,
     }))
 }
 

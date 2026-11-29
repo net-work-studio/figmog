@@ -47,6 +47,7 @@ pub(super) fn cmd_images(
     let fetched = if let Some(root) = socket_root
         && let Some(result) = socket::try_images_call(
             root,
+            "figmog_images",
             json!({"ids": ids, "format": format, "scale": scale, "file": db.key}),
         ) {
         from_socket_result(result?)?

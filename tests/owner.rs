@@ -1315,6 +1315,7 @@ fn a_worktree_without_a_default_does_not_inherit_the_owners_file() {
 struct FakeFigma {
     state: Mutex<(String, Value)>,
     file_fetches: AtomicUsize,
+    image_requests: AtomicUsize,
 }
 
 fn serve_fake_figma(fake: Arc<FakeFigma>) -> String {
@@ -1336,6 +1337,9 @@ fn serve_fake_figma(fake: Arc<FakeFigma>) -> String {
                     }
                 }
                 let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
+                if path.contains("/images") {
+                    fake.image_requests.fetch_add(1, Ordering::SeqCst);
+                }
                 let (status, body) = {
                     let state = fake.state.lock().unwrap();
                     if path == format!("/v1/files/{KEY}/meta") {
@@ -1395,6 +1399,7 @@ fn three_worktrees_share_one_mirror_and_one_edit_pulls_once() {
     let fake = Arc::new(FakeFigma {
         state: Mutex::new(("2026-08-01T00:00:00Z".into(), common::fixture_v1())),
         file_fetches: AtomicUsize::new(0),
+        image_requests: AtomicUsize::new(0),
     });
     let api = serve_fake_figma(fake.clone());
     let cwds: Vec<PathBuf> = std::iter::once(repo.path().to_path_buf())
@@ -1593,9 +1598,12 @@ fn assets_export_routes_through_the_owner_and_the_relay_passes_the_manifest() {
     let mut fixture = common::fixture_v1();
     fixture["document"]["children"][0]["children"][0]["fills"] =
         json!([{"type": "IMAGE", "imageRef": "feed01", "scaleMode": "FILL"}]);
+    fixture["document"]["children"][1]["children"][0]["children"][1]["fills"] =
+        json!([{"type": "IMAGE", "imageRef": "dead01", "scaleMode": "FILL"}]);
     seed(repo.path(), KEY, &fixture);
     seed(repo.path(), OTHER, &fixture);
-    let png = b"\x89PNG\r\n\x1a\nsynthetic".to_vec();
+    let mut png = b"\x89PNG\r\n\x1a\nsynthetic".to_vec();
+    png.resize(850 * 1024, 0);
     {
         let db = mirror_root(repo.path()).join(KEY).join("db");
         let mut st = figmog::open_store!(&db);
@@ -1638,10 +1646,17 @@ fn assets_export_routes_through_the_owner_and_the_relay_passes_the_manifest() {
             tx.upsert(&Id::ImageBlob(key), &Rec::ImageBlob(rec));
         });
     }
-    let mut relay = spawn_relay(&mut relay_command(
-        repo.path(),
-        &["--no-watch", "--no-upstream"],
-    ));
+    let fake = Arc::new(FakeFigma {
+        state: Mutex::new(("2026-08-01T00:00:00Z".into(), fixture)),
+        file_fetches: AtomicUsize::new(0),
+        image_requests: AtomicUsize::new(0),
+    });
+    let api = serve_fake_figma(fake.clone());
+    let mut relay = spawn_relay(
+        relay_command(repo.path(), &["--no-watch", "--no-upstream"])
+            .env("FIGMA_TOKEN", "synthetic-token")
+            .env("FIGMOG_API_BASE", api),
+    );
     relay.initialize();
     assert!(discovery(repo.path()).is_some(), "the owner is running");
 
@@ -1671,6 +1686,26 @@ fn assets_export_routes_through_the_owner_and_the_relay_passes_the_manifest() {
     assert_eq!(image["image_ref"], "feed01");
     let path = image["path"].as_str().unwrap();
     assert_eq!(std::fs::read(repo.path().join(path)).unwrap(), png);
+    assert_eq!(fake.image_requests.load(Ordering::SeqCst), 0);
+
+    relay.send(
+        &json!({"jsonrpc": "2.0", "id": 700, "method": "tools/call", "params": {
+            "name": "figmog_images", "arguments": {"ids": ["1:1"], "renders": false, "file": KEY}
+        }}),
+    );
+    let preview = relay.response(700);
+    assert_eq!(preview["result"]["isError"], false, "{preview}");
+    assert!(
+        preview["result"]["content"][1]["mimeType"].is_null(),
+        "{preview}"
+    );
+    let error = relay
+        .call(
+            "figmog_internal_asset_images",
+            json!({"ids": ["1:1"], "renders": false, "file": KEY}),
+        )
+        .unwrap_err();
+    assert!(error.contains("unknown tool"), "{error}");
 
     // 1:3 is an instance of 2:2 (key22): the relay passes the manifest.
     let spec = relay
@@ -1713,6 +1748,17 @@ fn assets_export_routes_through_the_owner_and_the_relay_passes_the_manifest() {
         )
         .unwrap();
     assert!(spec["node"]["content"]["assets"].is_null(), "{spec}");
+    common::command()
+        .args([
+            "assets",
+            "export",
+            "--icons",
+            &format!("https://www.figma.com/design/{KEY}/x?node-id=2-3"),
+        ])
+        .current_dir(repo.path())
+        .assert()
+        .success();
+    assert_eq!(fake.image_requests.load(Ordering::SeqCst), 0);
     relay.finish();
 }
 

@@ -26,6 +26,7 @@ import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { chromium, type Browser, type Page } from "playwright";
 import { compile } from "tailwindcss";
+import { decodePng } from "../src/png.js";
 
 /** Repository root, from `dist/test/` in the package. */
 const REPO = fileURLToPath(new URL("../../../../", import.meta.url));
@@ -241,6 +242,21 @@ describe("figmog spec's CSS translation in Chromium", () => {
         opacityUnitless: "0.9",
         lines: "First line\nSecond  line",
       });
+    });
+
+    test(`${mode}: a fixed-height text box paints only the allowed lines`, async () => {
+      const text = page(mode).locator('[data-id="2:35"]');
+      assert.equal(await text.textContent(), "First line\nSecond line\nThird line\nFourth line\nFifth line");
+      const { width, height, data } = decodePng(await text.screenshot({ scale: "css" }));
+      assert.equal(height, 100);
+      const painted = Array.from({ length: 5 }, () => false);
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const red = data[(y * width + x) * 4];
+          if (red !== undefined && red < 80) painted[Math.floor(y / 20)] = true;
+        }
+      }
+      assert.deepEqual(painted, [true, true, false, false, false]);
     });
   }
 });

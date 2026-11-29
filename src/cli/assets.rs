@@ -448,7 +448,7 @@ fn fetch_routed(
     fill_nodes: &[String],
 ) -> Result<(Blobs, Blobs), String> {
     let call = |args: Value| -> Result<Blobs, String> {
-        let result = socket::try_images_call(route, args)
+        let result = socket::try_images_call(route, crate::serve::ASSET_IMAGES, args)
             .unwrap_or_else(|| Err("the running figmog serve went away; retry".into()))?;
         Ok(super::images::from_socket_result(result)?
             .into_iter()
@@ -458,7 +458,7 @@ fn fetch_routed(
                 let value = match (f.data, f.entry["error"].as_str()) {
                     (Some(bytes), None) => Ok(bytes),
                     (_, Some(e)) => Err(e.to_string()),
-                    (None, None) => Err("too large to relay over the socket-routed tool call (>1MB) — stop `figmog serve` for this file, or use --no-socket, to fetch it directly".into()),
+                    (None, None) => Err("serve returned no data for this asset".into()),
                 };
                 Some((subject, value))
             })

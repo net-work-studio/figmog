@@ -221,10 +221,13 @@ pub(super) fn tools_rows(tools: &[Value]) -> Value {
 /// `text` (raw markup, SVG — see `images::to_mcp_content`'s own doc
 /// comment) — `interpret_call_response`'s "parse `content[0]`'s text as
 /// figmog's own JSON" contract only fits the single-text-block shape
-/// every other local tool returns, so `cli::images` (the only caller)
-/// needs the whole array to decode the payload blocks and write files
-/// itself.
-pub(super) fn try_images_call(route: &Route, args: Value) -> Option<Result<Value, String>> {
+/// every other local tool returns. Image and asset exports need the
+/// whole array to decode the payload blocks and write files themselves.
+pub(super) fn try_images_call(
+    route: &Route,
+    tool: &str,
+    args: Value,
+) -> Option<Result<Value, String>> {
     with_client(route, |client| {
         let resp = send_and_recv(
             client,
@@ -232,7 +235,7 @@ pub(super) fn try_images_call(route: &Route, args: Value) -> Option<Result<Value
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "tools/call",
-                "params": {"name": "figmog_images", "arguments": args.clone()},
+                "params": {"name": tool, "arguments": args.clone()},
             }),
         )?;
         if let Some(err) = resp.get("error") {
