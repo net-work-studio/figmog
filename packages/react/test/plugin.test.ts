@@ -4,8 +4,10 @@
 // binary is examples/dev-plugin's test.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { once } from "node:events";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
+import { connect as connectHttp2, type ClientHttp2Session, type OutgoingHttpHeaders } from "node:http2";
 import type { AddressInfo } from "node:net";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { chromium } from "playwright";
 import { build, createLogger, createServer, type InlineConfig, type ViteDevServer } from "vite";
-import { BRIDGE_PATH, fileKey, isLoopbackAddress, isLoopbackHost } from "../src/bridge.js";
+import { BRIDGE_PATH, checkCall, fileKey, isLoopbackAddress, isLoopbackHost } from "../src/bridge.js";
 import { figmog, type FigmogPluginOptions } from "../src/vite.js";
 import { FIXTURES, serveFixtures } from "./server.js";
 
@@ -73,11 +75,29 @@ function send(
   });
 }
 
-async function bridgeToken(devPort: number): Promise<string> {
-  const html = await (await fetch(`http://localhost:${devPort}/`)).text();
+function bridgeInfo(html: string): { token: string; url: string } {
   const match = /window\.__FIGMOG_BRIDGE__=Object\.freeze\((\{.*?\})\);/.exec(html);
   assert.ok(match?.[1], "the dev page carries the bridge token");
-  return (JSON.parse(match[1]) as { token: string }).token;
+  return JSON.parse(match[1]) as { token: string; url: string };
+}
+
+async function bridgeToken(devPort: number): Promise<string> {
+  const html = await (await fetch(`http://localhost:${devPort}/`)).text();
+  return bridgeInfo(html).token;
+}
+
+function sendHttp2(client: ClientHttp2Session, headers: OutgoingHttpHeaders, body?: string): Promise<Reply> {
+  return new Promise((resolve, reject) => {
+    const stream = client.request(headers);
+    let status = 0;
+    let text = "";
+    stream.setEncoding("utf8");
+    stream.on("response", (response) => { status = response[":status"] ?? 0; });
+    stream.on("data", (chunk: string) => { text += chunk; });
+    stream.on("end", () => resolve({ status, body: text }));
+    stream.on("error", reject);
+    stream.end(body);
+  });
 }
 
 let server: ViteDevServer;
@@ -124,9 +144,7 @@ before(async () => {
   await server.listen();
   port = (server.httpServer?.address() as AddressInfo).port;
   const html = await (await fetch(`http://localhost:${port}/`)).text();
-  const match = /window\.__FIGMOG_BRIDGE__=Object\.freeze\((\{.*?\})\);/.exec(html);
-  assert.ok(match?.[1], "the dev page carries the bridge token");
-  const info = JSON.parse(match[1]) as { token: string; url: string };
+  const info = bridgeInfo(html);
   assert.equal(info.url, BRIDGE_PATH);
   token = info.token;
   assert.match(token, /^[A-Za-z0-9_-]{43}$/);
@@ -209,6 +227,51 @@ describe("attributes", () => {
 });
 
 describe("bridge", () => {
+  test("uses HTTP/2 authority for same-origin HTTPS requests to Vite and the bridge", async (t) => {
+    // A synthetic loopback certificate trusted only by this test client.
+    const cert = await readFile(join(FIXTURES, "https", "localhost-cert.pem"));
+    const key = await readFile(join(FIXTURES, "https", "localhost-key.pem"));
+    const secure = await createServer(config({ attributes: false }, {
+      server: { host: "127.0.0.1", https: { cert, key }, port: 0, strictPort: true, ws: false },
+    }));
+    t.after(() => secure.close());
+    await secure.listen();
+    const { port: securePort } = secure.httpServer?.address() as AddressInfo;
+    const origin = `https://127.0.0.1:${securePort}`;
+    const client = connectHttp2(origin, { ca: cert });
+    try {
+      await once(client, "connect");
+      // node:http2 derives :authority from the connection URL and sends no Host.
+      const initial = await sendHttp2(client, { ":path": "/" });
+      assert.equal(initial.status, 200, initial.body);
+      const info = bridgeInfo(initial.body);
+      const headers = {
+        ":method": "POST",
+        ":path": info.url,
+        "content-type": "application/json",
+        origin,
+        "sec-fetch-site": "same-origin",
+        "x-figmog-token": info.token,
+      };
+      const body = JSON.stringify({ tool: "figmog_status" });
+      const html = await sendHttp2(client, { ":path": "/", origin });
+      const reply = await sendHttp2(client, headers, body);
+      assert.equal(html.status, 200, html.body);
+      assert.equal(bridgeInfo(html.body).token, info.token);
+      assert.equal(reply.status, 200, reply.body);
+
+      const otherOrigin = `https://localhost:${securePort}`;
+      assert.equal((await sendHttp2(client, { ":path": "/", origin: otherOrigin })).status, 403);
+      assert.equal((await sendHttp2(client, { ...headers, origin: otherOrigin }, body)).status, 403);
+      const nonLoopback = `example.invalid:${securePort}`;
+      const denied = await sendHttp2(client, { ...headers, ":authority": nonLoopback, origin: `https://${nonLoopback}` }, body);
+      assert.equal(denied.status, 403, denied.body);
+      assert.match(denied.body, /only answers on localhost/);
+    } finally {
+      client.destroy();
+    }
+  });
+
   test("answers an allowed read from the dev page, forwarding it unchanged", async () => {
     const reply = await call("figmog_node", { id: "10:1", file: PRODUCT });
     assert.equal(reply.status, 200, reply.body);
@@ -233,6 +296,16 @@ describe("bridge", () => {
       arguments: { file: PRODUCT, id: "1:2" },
       tool: "figmog_node",
     });
+  });
+
+  test("infers an allowlisted file from a page URL before considering the default", () => {
+    const library = "FakeLibraryFile01";
+    const page = `https://www.figma.com/design/${library}/Library?node-id=1-2`;
+    for (const tool of ["figmog_text", "figmog_find", "figmog_where", "figmog_at"]) {
+      assert.deepEqual(checkCall(tool, { page }, [PRODUCT, library], PRODUCT), { page, file: library });
+      assert.deepEqual(checkCall(tool, { page }, [library]), { page, file: library });
+      assert.throws(() => checkCall(tool, { page }, [PRODUCT], PRODUCT), { status: 403, message: /^page names/ });
+    }
   });
 
   test("refuses stale implicit defaults for library-only and empty file allowlists", async () => {

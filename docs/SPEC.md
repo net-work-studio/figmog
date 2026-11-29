@@ -2009,10 +2009,9 @@ download so a later opted-in request cannot return pre-refresh bytes.
   refetched, repairing the blob).
 - **Force refresh.** `--refresh` (tool: `refresh: true`) ignores every
   cached render, per-version and fingerprinted, and fetches again; a
-  successful download also updates or invalidates the other cache's
-  representation of that render, regardless of the reuse policy. A
-  refetched fingerprinted render replaces its index row, and the blob it
-  displaced is dropped once nothing references it. Fills are unaffected.
+  successful download commits the per-version replacement, fingerprint
+  replacement or invalidation, and deletion of any displaced blobs with
+  no remaining references in one transaction. Fills are unaffected.
 - **Eviction**, during render-write maintenance, in two separate passes
   over the index ordered
   oldest first (`seq`, then fingerprint as a deterministic tie-break;
@@ -3216,10 +3215,9 @@ anything is forwarded:
   `window.__FIGMOG_BRIDGE__ = {token, url}`; sent back as `x-figmog-token`
   and compared in constant time.
 - **Local only.** The peer address must be loopback (`127.0.0.1`, `::1`,
-  `::ffff:127.0.0.1`) and the `Host` header exactly `localhost`,
-  `127.0.0.1` or `[::1]` (any port) — so `vite --host` exposes nothing to
-  the network and DNS rebinding fails.
-- **Same origin.** `Origin` must equal `<scheme>://<Host>` — the page's own
+  `::ffff:127.0.0.1`) and the authority (HTTP/2 `:authority` or HTTP/1
+  `Host`) must name `localhost`, `127.0.0.1` or `[::1]` (any port).
+- **Same origin.** `Origin` must equal `<scheme>://<authority>` — the page's own
   origin — and `Sec-Fetch-Site`, when sent, `same-origin`. Vite's own CORS
   middleware runs first and allows every localhost origin by default, so
   another local dev server's page (another project) can send a request:
@@ -3236,7 +3234,7 @@ anything is forwarded:
   `figmog_sync`, `figmog_files`, the internal write tools, `tools/list`
   or any desktop-proxy tool.
 - **This project's files.** An explicit `file`, and a Figma URL naming a
-  file in `id`/`under`/`target`, must be one of figmog.toml's `[files]`
+  file in `id`/`under`/`target`/`page`, must be one of figmog.toml's `[files]`
   keys. The bridge explicitly pins every forwarded call to an allowlisted
   file, using the declared `[files] default` when the call supplies none.
   Without a declared default, calls must identify an allowlisted file;
@@ -3280,9 +3278,10 @@ matches (`SelectorMatchError`, exit 1).
 every skip reason, determinism), `test/plugin.test.ts` (a real Vite dev
 server on every interface with a stand-in figmog: attributes from settings
 and options, nothing in a production build, and the bridge's refusals —
-no/wrong token, other origins, non-loopback Host and peer, non-allowlisted
-tools, other projects' files, malformed requests, CORS headers removed —
-plus relay restart), `test/target.test.ts` (manifest validation, PNGs,
+no/wrong token, other origins, non-loopback authority and peer,
+non-allowlisted tools, other projects' files, malformed requests, CORS
+headers removed — plus HTTPS over HTTP/2 and relay restart),
+`test/target.test.ts` (manifest validation, PNGs,
 zero/multiple matches, CLI); `examples/dev-plugin/test/e2e.test.mjs`
 against the built figmog binary in a fresh `git init` copy of the sample
 app with the synthetic `tests/fixtures/map/pricing.json` mirrored by

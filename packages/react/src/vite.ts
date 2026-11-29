@@ -6,7 +6,9 @@ import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import type { TLSSocket } from "node:tls";
 import type { Logger, Plugin, ResolvedConfig } from "vite";
-import { BRIDGE_GLOBAL, BRIDGE_PATH, handleBridgeRequest, isBridgeUrl, protectHtmlResponse, removeCorsHeaders } from "./bridge.js";
+import {
+  BRIDGE_GLOBAL, BRIDGE_PATH, handleBridgeRequest, isBridgeUrl, protectHtmlResponse, removeCorsHeaders, requestAuthority,
+} from "./bridge.js";
 import { figmogBinary, message, readMapTargets, readSettings, type ProjectSettings } from "./figmog.js";
 import { markModule, type MarkSpec } from "./mark.js";
 import { FigmogRelay } from "./relay.js";
@@ -136,7 +138,8 @@ export function figmog(options: FigmogPluginOptions = {}): Plugin {
           // Vite renders it, removing any CORS permission already added.
           const scheme = (request.socket as TLSSocket).encrypted === true ? "https" : "http";
           const origin = request.headers.origin;
-          if (origin !== undefined && origin !== `${scheme}://${request.headers.host}`) {
+          const authority = requestAuthority(request.headers);
+          if (origin !== undefined && (authority === undefined || origin !== `${scheme}://${authority}`)) {
             removeCorsHeaders(response);
             response.writeHead(403, { "cache-control": "no-store", "content-type": "text/plain; charset=utf-8" });
             response.end("the figmog dev server only answers its own origin");

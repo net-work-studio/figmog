@@ -4,7 +4,7 @@
 // (`vite --host` exposes it to the network), so every request must:
 //
 // - come from this machine (loopback peer address);
-// - name a loopback Host (`localhost`, `127.0.0.1` or `[::1]`), which also
+// - name a loopback authority (`localhost`, `127.0.0.1` or `[::1]`), which also
 //   defeats DNS rebinding;
 // - come from the dev page itself: `Origin` equal to the request's own
 //   origin, so another local dev server's page (another project) is refused;
@@ -16,7 +16,7 @@
 // The Figma token never leaves figmog: the bridge forwards tool calls and
 // returns their results, nothing else.
 import { timingSafeEqual } from "node:crypto";
-import type { IncomingMessage, OutgoingHttpHeader, OutgoingHttpHeaders, ServerResponse } from "node:http";
+import type { IncomingHttpHeaders, IncomingMessage, OutgoingHttpHeader, OutgoingHttpHeaders, ServerResponse } from "node:http";
 import type { TLSSocket } from "node:tls";
 import { isObject } from "./figmog.js";
 
@@ -92,9 +92,15 @@ export function isLoopbackAddress(address: string | undefined): boolean {
   return address !== undefined && LOOPBACK_ADDRESSES.has(address);
 }
 
-/** Whether a Host header names a loopback host (`localhost`, `127.0.0.1`, `[::1]`). */
+/** Whether an authority names a loopback host (`localhost`, `127.0.0.1`, `[::1]`). */
 export function isLoopbackHost(host: string | undefined): boolean {
   return host !== undefined && LOOPBACK_HOST.test(host);
+}
+
+/** The authority from an HTTP/2 or HTTP/1 request. */
+export function requestAuthority(headers: IncomingHttpHeaders): string | undefined {
+  const authority = headers[":authority"] ?? headers.host;
+  return typeof authority === "string" ? authority : undefined;
 }
 
 const FILE_KEY = /^[A-Za-z0-9]{10,}$/;
@@ -112,8 +118,8 @@ export function fileKey(input: string): string | null {
   return key !== undefined && FILE_KEY.test(key) ? key : null;
 }
 
-/** Node-id arguments that may carry a Figma URL naming a file. */
-const NODE_REF_ARGS = ["id", "under", "target"] as const;
+/** Node-id arguments that may carry a Figma URL, in the relay's inference order. */
+const NODE_REF_ARGS = ["id", "under", "target", "page"] as const;
 
 /**
  * Validates a call and returns arguments pinned to an allowlisted file.
@@ -168,19 +174,19 @@ function tokenMatches(expected: string, given: string | string[] | undefined): b
 }
 
 /**
- * Checks where a request comes from: loopback peer, loopback Host, same-origin
+ * Checks where a request comes from: loopback peer, loopback authority, same-origin
  * `Origin`, the session token. Throws a {@link BridgeError} (403 or 401).
  */
 export function checkRequest(request: IncomingMessage, token: string): void {
   if (!isLoopbackAddress(request.socket.remoteAddress)) {
     throw new BridgeError(403, "the figmog bridge only answers requests from this machine");
   }
-  const host = request.headers.host;
-  if (!isLoopbackHost(host)) {
+  const authority = requestAuthority(request.headers);
+  if (!isLoopbackHost(authority)) {
     throw new BridgeError(403, "the figmog bridge only answers on localhost, 127.0.0.1 or [::1]");
   }
   const scheme = (request.socket as TLSSocket).encrypted === true ? "https" : "http";
-  if (request.headers.origin !== `${scheme}://${host}`) {
+  if (request.headers.origin !== `${scheme}://${authority}`) {
     throw new BridgeError(403, "the figmog bridge only answers the dev page's own origin");
   }
   const site = request.headers["sec-fetch-site"];

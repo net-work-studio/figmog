@@ -45,7 +45,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fold::pipeline::terminal::{MultimapReader, TableReader};
 use fold::pipeline::{Keyed, Push};
-use fold::stream::{KeyedStream, Readable};
+use fold::stream::{KeyedStream, KeyedTx, Readable};
 use serde_json::{Value, json};
 
 use crate::api::{ApiError, FigmaApi};
@@ -427,12 +427,10 @@ pub struct RenderEviction {
 ///    reference exceed `max_bytes`, the oldest remaining row, valid or
 ///    not.
 ///
-/// A blob is removed once no remaining row references it — including
-/// `displaced` blobs, those an overwritten row used to reference.
+/// A blob is removed once no remaining row references it.
 pub fn plan_render_eviction(
     index: &BTreeMap<String, RenderIndexRec>,
     orphans: &BTreeSet<String>,
-    displaced: &BTreeSet<String>,
     max_bytes: u64,
 ) -> RenderEviction {
     let mut order: Vec<&RenderIndexRec> = index.values().collect();
@@ -475,12 +473,49 @@ pub fn plan_render_eviction(
     let blobs: BTreeSet<String> = evicted
         .iter()
         .map(|row| row.sha256.clone())
-        .chain(displaced.iter().cloned())
         .filter(|sha| refs.get(sha.as_str()).is_none_or(|(_, count)| *count == 0))
         .collect();
     RenderEviction {
         index: evicted.iter().map(|row| row.fingerprint.clone()).collect(),
         blobs: blobs.into_iter().collect(),
+    }
+}
+
+/// Update the index and reference counts captured by `scan`. The caller
+/// commits this eviction alongside the replacement so an interrupted
+/// batch cannot leave behind old index rows or unreferenced blobs.
+fn replace_render_index(
+    index: &mut BTreeMap<String, RenderIndexRec>,
+    orphans: &mut BTreeSet<String>,
+    blob_refs: &mut BTreeMap<String, usize>,
+    mut invalidated: Vec<String>,
+    replacement: Option<&RenderIndexRec>,
+) -> RenderEviction {
+    let mut removed = Vec::new();
+    if let Some(row) = replacement {
+        invalidated.retain(|fp| fp != &row.fingerprint);
+        orphans.remove(&row.fingerprint);
+        *blob_refs.entry(row.sha256.clone()).or_default() += 1;
+        removed.extend(index.insert(row.fingerprint.clone(), row.clone()));
+    }
+    for fp in &invalidated {
+        orphans.remove(fp);
+        removed.extend(index.remove(fp));
+    }
+
+    let mut blobs = Vec::new();
+    for row in removed {
+        let refs = blob_refs.get_mut(&row.sha256).expect("indexed blob");
+        *refs -= 1;
+        if *refs == 0 {
+            blob_refs.remove(&row.sha256);
+            blobs.push(row.sha256);
+        }
+    }
+    blobs.sort();
+    RenderEviction {
+        index: invalidated,
+        blobs,
     }
 }
 
@@ -900,9 +935,19 @@ pub fn resolve<P: Push<Keyed<Id, Rec>>>(
     // Fingerprinted renders written by this call (NWS-2958) get insertion
     // sequence numbers after every stored row's.
     let mut next_seq = render_index.values().map(|row| row.seq).max().unwrap_or(0) + 1;
-    let mut displaced: BTreeSet<String> = BTreeSet::new();
     let mut wrote_fingerprinted = false;
     let scale_m = scale_milli(scale);
+    let mut blob_refs = BTreeMap::new();
+    let mut refresh_fps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (fp, row) in &render_index {
+        *blob_refs.entry(row.sha256.clone()).or_default() += 1;
+        if policy.refresh && row.format == format && row.scale_milli == scale_m {
+            refresh_fps
+                .entry(row.subject.clone())
+                .or_default()
+                .push(fp.clone());
+        }
+    }
     let unavailable_reason = if file_key.is_none() {
         NO_FILE_KEY_MSG
     } else {
@@ -956,27 +1001,7 @@ pub fn resolve<P: Push<Keyed<Id, Rec>>>(
                                 ),
                                 Some(url) => match download(url) {
                                     Ok(bytes) => {
-                                        // A successful refresh supersedes
-                                        // both cache policies for this exact
-                                        // render identity. Remove every old
-                                        // fingerprint, then optionally store
-                                        // the new opted-in one below.
-                                        if policy.refresh && pinned_version.is_some() {
-                                            orphans.extend(render_index.iter().filter_map(
-                                                |(fp, row)| {
-                                                    (row.subject == *id
-                                                        && row.format == format
-                                                        && row.scale_milli == scale_m)
-                                                        .then_some(fp.clone())
-                                                },
-                                            ));
-                                        }
-                                        if let Some(fp) = render_fps.get(id)
-                                            && pinned_version.is_some()
-                                        {
-                                            // Opted-in reuse (NWS-2958): the
-                                            // render is pinned to the version
-                                            // the fingerprint was computed at.
+                                        let replacement = render_fps.get(id).map(|fp| {
                                             let row = RenderIndexRec {
                                                 fingerprint: fp.clone(),
                                                 scheme: RENDER_FINGERPRINT_SCHEME,
@@ -989,28 +1014,38 @@ pub fn resolve<P: Push<Keyed<Id, Rec>>>(
                                                 byte_len: bytes.len() as u64,
                                             };
                                             next_seq += 1;
-                                            store_render(st, &row, &bytes);
-                                            if let Some(old) = render_index.insert(fp.clone(), row)
-                                            {
-                                                displaced.insert(old.sha256);
+                                            row
+                                        });
+                                        let evict = replace_render_index(
+                                            &mut render_index,
+                                            &mut orphans,
+                                            &mut blob_refs,
+                                            refresh_fps.remove(id).unwrap_or_default(),
+                                            replacement.as_ref(),
+                                        );
+                                        // Commit both representations and any displaced
+                                        // blobs before starting the next download.
+                                        st.wtx(|tx| {
+                                            if let Some(row) = &replacement {
+                                                upsert_render(tx, row, &bytes);
                                             }
-                                            orphans.remove(fp);
-                                            wrote_fingerprinted = true;
-                                        }
-                                        if !render_fps.contains_key(id) || policy.refresh {
-                                            let key = image_key(RENDER, id, format, scale_m);
-                                            store_image(
-                                                st,
-                                                &key,
-                                                RENDER,
-                                                id,
-                                                format,
-                                                scale_m,
-                                                &version,
-                                                &bytes,
-                                                pinned_version.is_some(),
-                                            );
-                                        }
+                                            if replacement.is_none() || policy.refresh {
+                                                let key = image_key(RENDER, id, format, scale_m);
+                                                upsert_image(
+                                                    tx,
+                                                    &key,
+                                                    RENDER,
+                                                    id,
+                                                    format,
+                                                    scale_m,
+                                                    &version,
+                                                    &bytes,
+                                                    pinned_version.is_some(),
+                                                );
+                                            }
+                                            evict_render(tx, evict);
+                                        });
+                                        wrote_fingerprinted |= replacement.is_some();
                                         ImageItem {
                                             subject: id.clone(),
                                             kind: RENDER,
@@ -1061,25 +1096,11 @@ pub fn resolve<P: Push<Keyed<Id, Rec>>>(
         }
     }
 
-    // Render cache upkeep (NWS-2958), on write maintenance or successful
-    // refresh. A non-reuse refresh only invalidates matching identities;
-    // quota enforcement remains an opted-in policy.
+    // General render cache upkeep remains an opted-in policy.
     if wrote_fingerprinted || !orphans.is_empty() {
-        let max_bytes = if policy.reuse {
-            policy.max_bytes
-        } else {
-            u64::MAX
-        };
-        let plan = plan_render_eviction(&render_index, &orphans, &displaced, max_bytes);
+        let plan = plan_render_eviction(&render_index, &orphans, policy.max_bytes);
         if !plan.index.is_empty() || !plan.blobs.is_empty() {
-            st.wtx(|tx| {
-                for fp in &plan.index {
-                    tx.remove(&Id::RenderIndex(fp.clone()));
-                }
-                for sha in &plan.blobs {
-                    tx.remove(&Id::RenderBlob(sha.clone()));
-                }
-            });
+            st.wtx(|tx| evict_render(tx, plan));
         }
     }
 
@@ -1187,6 +1208,33 @@ fn store_image<P: Push<Keyed<Id, Rec>>>(
     bytes: &[u8],
     pinned: bool,
 ) {
+    st.wtx(|tx| {
+        upsert_image(
+            tx,
+            key,
+            kind,
+            subject,
+            format,
+            scale_milli,
+            file_version,
+            bytes,
+            pinned,
+        )
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_image<P: Push<Keyed<Id, Rec>>>(
+    tx: &mut KeyedTx<'_, '_, '_, Id, Rec, P>,
+    key: &str,
+    kind: &str,
+    subject: &str,
+    format: &str,
+    scale_milli: u32,
+    file_version: &str,
+    bytes: &[u8],
+    pinned: bool,
+) {
     let rec = ImageBlobRec {
         key_hash: key.to_string(),
         kind: kind.to_string(),
@@ -1196,48 +1244,51 @@ fn store_image<P: Push<Keyed<Id, Rec>>>(
         file_version: file_version.to_string(),
         bytes: bytes.to_vec(),
     };
-    st.wtx(|tx| {
+    tx.upsert(&Id::ImageBlob(key.to_string()), &Rec::ImageBlob(rec));
+    // The marker is written (or cleared) in the same transaction as
+    // the row it describes, so the two can never disagree.
+    let pin_id = Id::ImagePin(key.to_string());
+    if pinned {
         tx.upsert(
-            &Id::ImageBlob(key.to_string()),
-            &Rec::ImageBlob(rec.clone()),
+            &pin_id,
+            &Rec::ImagePin(ImagePinRec {
+                generation: RENDER_PIN_GENERATION,
+                file_version: file_version.to_string(),
+            }),
         );
-        // The marker is written (or cleared) in the same transaction as
-        // the row it describes, so the two can never disagree.
-        let pin_id = Id::ImagePin(key.to_string());
-        if pinned {
-            tx.upsert(
-                &pin_id,
-                &Rec::ImagePin(ImagePinRec {
-                    generation: RENDER_PIN_GENERATION,
-                    file_version: file_version.to_string(),
-                }),
-            );
-        } else {
-            tx.remove(&pin_id);
-        }
-    });
+    } else {
+        tx.remove(&pin_id);
+    }
 }
 
-/// Write one fingerprinted render (NWS-2958): its immutable,
-/// content-addressed blob and its index row, in one transaction.
-fn store_render<P: Push<Keyed<Id, Rec>>>(
-    st: &mut KeyedStream<Id, Rec, P>,
+fn upsert_render<P: Push<Keyed<Id, Rec>>>(
+    tx: &mut KeyedTx<'_, '_, '_, Id, Rec, P>,
     row: &RenderIndexRec,
     bytes: &[u8],
 ) {
-    st.wtx(|tx| {
-        tx.upsert(
-            &Id::RenderBlob(row.sha256.clone()),
-            &Rec::RenderBlob(RenderBlobRec {
-                sha256: row.sha256.clone(),
-                bytes: bytes.to_vec(),
-            }),
-        );
-        tx.upsert(
-            &Id::RenderIndex(row.fingerprint.clone()),
-            &Rec::RenderIndex(row.clone()),
-        );
-    });
+    tx.upsert(
+        &Id::RenderBlob(row.sha256.clone()),
+        &Rec::RenderBlob(RenderBlobRec {
+            sha256: row.sha256.clone(),
+            bytes: bytes.to_vec(),
+        }),
+    );
+    tx.upsert(
+        &Id::RenderIndex(row.fingerprint.clone()),
+        &Rec::RenderIndex(row.clone()),
+    );
+}
+
+fn evict_render<P: Push<Keyed<Id, Rec>>>(
+    tx: &mut KeyedTx<'_, '_, '_, Id, Rec, P>,
+    plan: RenderEviction,
+) {
+    for fp in plan.index {
+        tx.remove(&Id::RenderIndex(fp));
+    }
+    for sha in plan.blobs {
+        tx.remove(&Id::RenderBlob(sha));
+    }
 }
 
 /// Distinct `imageRef` hashes among a raw node JSON's `fills` array
@@ -2954,6 +3005,77 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_refresh_commits_each_completed_render_and_its_blob_cleanup() {
+        for reuse in [false, true] {
+            for shared_blob in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let db = dir.path().join("db");
+                let mut st = crate::open_store!(&db);
+                mirror!(st, &Design::default());
+                let script = Script::new();
+                let frames = ids(&["1:1", "2:1"]);
+
+                // Seed both cache representations so each policy has old bytes.
+                let seed = RenderPolicy {
+                    reuse: true,
+                    refresh: true,
+                    ..RenderPolicy::default()
+                };
+                let old_download = |url: &str| {
+                    if shared_blob {
+                        Ok(b"shared".to_vec())
+                    } else {
+                        url_bytes(url)
+                    }
+                };
+                answer(&script, &frames, "a");
+                let old =
+                    scan_and_resolve!(st, Some(&script), &old_download, &frames, "png", None, seed);
+                assert!(old.iter().all(|item| item.error.is_none()));
+                assert_eq!(index_rows!(st).len(), 2);
+
+                let refresh = RenderPolicy { reuse, ..seed };
+                let interrupt = |url: &str| {
+                    if url == "https://s3/2:1-b.png" {
+                        panic!("second render interrupted");
+                    }
+                    url_bytes(url)
+                };
+                answer(&script, &frames, "b");
+                let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    scan_and_resolve!(st, Some(&script), &interrupt, &frames, "png", None, refresh)
+                }))
+                .unwrap_err();
+                assert_eq!(
+                    panic.downcast_ref::<&str>(),
+                    Some(&"second render interrupted")
+                );
+                drop(st);
+
+                let mut st = crate::open_store!(&db);
+                let fresh = url_bytes("https://s3/1:1-b.png").unwrap();
+                for reuse in [false, true] {
+                    let policy = RenderPolicy {
+                        reuse,
+                        ..RenderPolicy::default()
+                    };
+                    let hits =
+                        scan_and_resolve!(st, None, &url_bytes, &frames, "png", None, policy);
+                    assert!(hits.iter().all(|item| item.cached && item.error.is_none()));
+                    assert_eq!(hits[0].bytes, fresh, "{refresh:?} -> {policy:?}");
+                    assert_eq!(hits[1].bytes, old[1].bytes);
+                }
+                let mut expected_blobs = vec![render_blob_digest(&old[1].bytes)];
+                if reuse {
+                    expected_blobs.push(render_blob_digest(&fresh));
+                }
+                expected_blobs.sort();
+                assert_eq!(blob_keys!(st), expected_blobs);
+            }
+        }
+    }
+
+    #[test]
     fn missing_version_disables_fingerprint_reads_and_preserves_existing_rows() {
         for missing_meta in [true, false] {
             let dir = tempfile::tempdir().unwrap();
@@ -3164,19 +3286,18 @@ mod tests {
         .collect();
         let orphans: BTreeSet<String> = ["f-new-orphan", "f-old-orphan"].map(String::from).into();
 
-        let none = BTreeSet::new();
         // Plenty of room: only orphans go.
-        let plan = plan_render_eviction(&index, &orphans, &none, 1_000);
+        let plan = plan_render_eviction(&index, &orphans, 1_000);
         assert_eq!(plan.index, ["f-old-orphan", "f-new-orphan"]);
         assert_eq!(plan.blobs, ["s1", "s2"]);
 
         // Room for two: then the oldest valid render goes too.
-        let plan = plan_render_eviction(&index, &orphans, &none, 20);
+        let plan = plan_render_eviction(&index, &orphans, 20);
         assert_eq!(plan.index, ["f-old-orphan", "f-new-orphan", "f-valid-old"]);
         assert_eq!(plan.blobs, ["s1", "s2", "s3"]);
 
         // A zero quota empties the cache, deterministically ordered.
-        let plan = plan_render_eviction(&index, &BTreeSet::new(), &none, 0);
+        let plan = plan_render_eviction(&index, &BTreeSet::new(), 0);
         assert_eq!(
             plan.index,
             [
@@ -3200,20 +3321,14 @@ mod tests {
         .collect();
         let none = BTreeSet::new();
         // 20 distinct bytes fit exactly: nothing to do.
-        let plan = plan_render_eviction(&index, &none, &none, 20);
+        let plan = plan_render_eviction(&index, &none, 20);
         assert_eq!(plan, RenderEviction::default());
 
         // Over by one: "a" (tie at seq 1, smaller fingerprint) goes first,
         // but its blob stays while "b" still references it, so "b" goes
         // too before the total drops.
-        let plan = plan_render_eviction(&index, &none, &none, 19);
+        let plan = plan_render_eviction(&index, &none, 19);
         assert_eq!(plan.index, ["a", "b"]);
         assert_eq!(plan.blobs, ["shared"]);
-
-        // A displaced blob is dropped only once nothing references it.
-        let displaced: BTreeSet<String> = ["gone", "own"].map(String::from).into();
-        let plan = plan_render_eviction(&index, &none, &displaced, 100);
-        assert!(plan.index.is_empty());
-        assert_eq!(plan.blobs, ["gone"]);
     }
 }
