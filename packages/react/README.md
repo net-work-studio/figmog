@@ -56,9 +56,9 @@ component, an array — is skipped with a warning on the dev server's console,
 never half-marked; so is one that already has `data-figmog`, or that several
 map entries resolve to through equivalent paths or aliased exports. Explicit
 markers passed through props spreads override the automatic defaults.
-Local identifiers passed to `memo` or `forwardRef` are followed only when
-the module contains no writes or repeated declarations for those names
-or their aliases; uncertain bindings are skipped with a warning.
+The plugin follows `memo` and `forwardRef` calls when their bindings resolve
+to React imports. It skips uncertain bindings, including reassigned
+component arguments and aliases, with a warning.
 One component renders many instances (every card gets the same attributes), so
 verification captures through a `data-testid` in figmog.targets.json, not
 through these.
@@ -122,11 +122,14 @@ node dist/src/cli.js target --manifest figmog.targets.json --target pricing-pro 
   --base-url http://localhost:5173 --out shots
 ```
 
-writes `shots/pricing-pro-1440x900.png` and `-390x844.png` (the v1 contract
-viewports; `--viewport WxH` to override) with their capture manifests, plus
-`shots/pricing-pro.target.json`, and prints that path. Like `capture`, it
-fails (exit 1) unless the locator matches exactly one element. The API is
-`captureTarget({ manifest, target, baseUrl, outDir })`.
+writes `pricing-pro-1440x900.png` and `pricing-pro-390x844.png` with their
+capture manifests in a unique run directory under `shots/`. Use `--viewport
+WxH` to override the contract viewports. Once every viewport succeeds, the
+command replaces `shots/pricing-pro.target.json` and prints that path. The
+summary's artifact paths are relative to the summary. The command exits 1
+if the locator matches zero or multiple elements or a main-frame navigation
+leaves the dev-server origin. The API is `captureTarget({ manifest, target,
+baseUrl, outDir })`.
 
 ## Setup
 

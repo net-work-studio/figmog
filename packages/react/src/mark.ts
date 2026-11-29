@@ -88,19 +88,64 @@ function unwrap(node: Node): Node {
 }
 
 type ComponentResolution = { fn: Node; reason: null } | { fn: null; reason: string };
+type ReactBinding = "module" | "wrapper";
+
+interface ModuleBindings {
+  locals: Map<string, Node>;
+  exports: Map<string, string>;
+  reactImports: Map<string, ReactBinding>;
+}
+
+function memberName(member: Node): string | null {
+  const property = child(member, "property");
+  return field(member, "computed") === true && property?.type !== "Literal" ? null : name(property);
+}
+
+/** Follow stable aliases to React imports, allowing one statically named member. */
+function reactBinding(
+  value: Node | null,
+  { locals, reactImports }: ModuleBindings,
+  writes?: ReadonlySet<string>,
+): ReactBinding | undefined {
+  const seen = new Set<Node>();
+  let member = false;
+  while (value !== null) {
+    const node = unwrap(value);
+    if (seen.has(node)) return undefined;
+    seen.add(node);
+    if (node.type === "MemberExpression" && !member) {
+      const property = memberName(node);
+      if (property === null || !COMPONENT_WRAPPERS.has(property)) return undefined;
+      member = true;
+      value = child(node, "object");
+      continue;
+    }
+    if (node.type !== "Identifier") return undefined;
+    const id = name(node);
+    if (id === null || writes?.has(id) === true) return undefined;
+    const imported = reactImports.get(id);
+    if (imported !== undefined) {
+      if (!member) return imported;
+      return imported === "module" ? "wrapper" : undefined;
+    }
+    value = locals.get(id) ?? null;
+  }
+  return undefined;
+}
 
 /** Resolve only bindings whose declaration still describes their value. */
 function componentFunction(
   value: string,
-  locals: ReadonlyMap<string, Node>,
+  bindings: ModuleBindings,
   writes: ReadonlySet<string>,
+  allowReactWrappers: boolean,
 ): ComponentResolution {
   const seen = new Set<Node>();
   let current: Node | string = value;
   while (true) {
     if (typeof current === "string") {
       if (writes.has(current)) return { fn: null, reason: `binding ${current} may be reassigned; mark it explicitly` };
-      const local = locals.get(current);
+      const local = bindings.locals.get(current);
       if (local === undefined) return { fn: null, reason: "not a function component" };
       current = local;
     }
@@ -114,12 +159,10 @@ function componentFunction(
       current = id;
       continue;
     }
-    if (node.type === "CallExpression") {
+    if (node.type === "CallExpression" && allowReactWrappers) {
       const callee = child(node, "callee");
-      const calleeName =
-        callee?.type === "MemberExpression" ? name(child(callee, "property")) : name(callee);
       const first = list(node, "arguments")[0];
-      if (calleeName !== null && COMPONENT_WRAPPERS.has(calleeName) && first !== undefined) {
+      if (first !== undefined && reactBinding(callee, bindings, writes) === "wrapper") {
         current = first;
         continue;
       }
@@ -129,9 +172,10 @@ function componentFunction(
 }
 
 /** Top-level bindings and exports of a module. */
-function bindings(program: Node): { locals: Map<string, Node>; exports: Map<string, string> } {
+function bindings(program: Node): ModuleBindings {
   const locals = new Map<string, Node>();
   const exports = new Map<string, string>();
+  const reactImports = new Map<string, ReactBinding>();
   const declare = (declaration: Node, exported: boolean): void => {
     if (declaration.type === "FunctionDeclaration") {
       const id = name(child(declaration, "id"));
@@ -151,7 +195,20 @@ function bindings(program: Node): { locals: Map<string, Node>; exports: Map<stri
     }
   };
   for (const statement of list(program, "body")) {
-    if (statement.type === "ExportNamedDeclaration") {
+    if (statement.type === "ImportDeclaration" && name(child(statement, "source")) === "react"
+      && field(statement, "importKind") !== "type") {
+      for (const specifier of list(statement, "specifiers")) {
+        const local = name(child(specifier, "local"));
+        if (local === null || field(specifier, "importKind") === "type") continue;
+        const imported = name(child(specifier, "imported"));
+        if (specifier.type === "ImportDefaultSpecifier" || specifier.type === "ImportNamespaceSpecifier"
+          || imported === "default") {
+          reactImports.set(local, "module");
+        } else if (imported !== null && COMPONENT_WRAPPERS.has(imported)) {
+          reactImports.set(local, "wrapper");
+        }
+      }
+    } else if (statement.type === "ExportNamedDeclaration") {
       const declaration = child(statement, "declaration");
       if (declaration !== null) declare(declaration, true);
       if (child(statement, "source") === null) {
@@ -173,23 +230,22 @@ function bindings(program: Node): { locals: Map<string, Node>; exports: Map<stri
       declare(statement, false);
     }
   }
-  return { locals, exports };
+  return { locals, exports, reactImports };
 }
 
-/** Names written by an assignment pattern; member properties do not rebind. */
-function assignedNames(value: Node | null, out: Set<string>): void {
+/** Visit the named bindings or members written by an assignment pattern. */
+function assignmentTargets(value: Node | null, visit: (target: Node) => void): void {
   if (value === null) return;
   const node = unwrap(value);
-  const id = name(node);
-  if (node.type === "Identifier" && id !== null) out.add(id);
+  if (node.type === "Identifier" || node.type === "MemberExpression") visit(node);
   else if (node.type === "ObjectPattern") {
     for (const property of list(node, "properties")) {
-      assignedNames(child(property, property.type === "RestElement" ? "argument" : "value"), out);
+      assignmentTargets(child(property, property.type === "RestElement" ? "argument" : "value"), visit);
     }
   } else if (node.type === "ArrayPattern") {
-    for (const element of list(node, "elements")) assignedNames(element, out);
+    for (const element of list(node, "elements")) assignmentTargets(element, visit);
   } else if (node.type === "RestElement" || node.type === "AssignmentPattern") {
-    assignedNames(child(node, node.type === "RestElement" ? "argument" : "left"), out);
+    assignmentTargets(child(node, node.type === "RestElement" ? "argument" : "left"), visit);
   }
 }
 
@@ -199,24 +255,32 @@ function assignedNames(value: Node | null, out: Set<string>): void {
  * an initializer uncertain. Shadowed names may cause a conservative skip; we
  * never infer execution order or use a stale initializer to claim a JSX root.
  */
-function writtenBindings(program: Node): Set<string> {
+function writtenBindings(program: Node): { writes: Set<string>; memberWrites: Node[] } {
   const writes = new Set<string>();
+  const memberWrites: Node[] = [];
   const declarations = new Set<string>();
+  const recordWrite = (target: Node): void => {
+    if (target.type === "MemberExpression") memberWrites.push(target);
+    else {
+      const id = name(target);
+      if (id !== null) writes.add(id);
+    }
+  };
   const visit = (node: Node): void => {
     let declared: Node | null = null;
     if (node.type === "VariableDeclarator" || node.type === "FunctionDeclaration") declared = child(node, "id");
     if (declared !== null) {
-      const names = new Set<string>();
-      assignedNames(declared, names);
-      for (const id of names) {
+      assignmentTargets(declared, (target) => {
+        const id = name(target);
+        if (id === null) return;
         if (declarations.has(id)) writes.add(id);
         declarations.add(id);
-      }
+      });
     }
-    if (node.type === "AssignmentExpression") assignedNames(child(node, "left"), writes);
-    else if (node.type === "UpdateExpression") assignedNames(child(node, "argument"), writes);
-    else if (node.type === "ForInStatement" || node.type === "ForOfStatement") {
-      assignedNames(child(node, "left"), writes);
+    if (node.type === "AssignmentExpression" || node.type === "ForInStatement" || node.type === "ForOfStatement") {
+      assignmentTargets(child(node, "left"), recordWrite);
+    } else if (node.type === "UpdateExpression" || (node.type === "UnaryExpression" && field(node, "operator") === "delete")) {
+      assignmentTargets(child(node, "argument"), recordWrite);
     }
     for (const value of Object.values(node as unknown as Record<string, unknown>)) {
       if (Array.isArray(value)) value.filter(isNode).forEach(visit);
@@ -224,7 +288,7 @@ function writtenBindings(program: Node): Set<string> {
     }
   };
   visit(program);
-  return writes;
+  return { writes, memberWrites };
 }
 
 /** Every value a component function can return (its own `return`s only). */
@@ -312,16 +376,23 @@ export function markModule(code: string, filename: string, specs: readonly MarkS
     for (const spec of specs) skipped.push({ exportName: spec.exportName, reason });
     return { code: null, marked, skipped };
   }
-  const { locals, exports } = bindings(program);
-  const writes = writtenBindings(program);
+  const moduleBindings = bindings(program);
+  const { writes, memberWrites } = writtenBindings(program);
+  // Follow a receiver's initializer even if it was later reassigned: the
+  // property write may have used the original React object.
+  const allowReactWrappers = !memberWrites.some((member) => {
+    const property = memberName(member);
+    return (property === null || COMPONENT_WRAPPERS.has(property))
+      && reactBinding(child(member, "object"), moduleBindings) === "module";
+  });
   const inserts: { at: number; text: string }[] = [];
   // Resolve every export before editing: several export names can refer to
   // the same function (or return the same root). None can claim that element.
   const candidates = [...specs].sort((a, b) => a.exportName.localeCompare(b.exportName)).map((spec) => {
-    const exported = exports.get(spec.exportName);
+    const exported = moduleBindings.exports.get(spec.exportName);
     const { fn, reason: resolutionReason } = exported === undefined
       ? { fn: null, reason: "no such export" }
-      : componentFunction(exported, locals, writes);
+      : componentFunction(exported, moduleBindings, writes, allowReactWrappers);
     const elements: Node[] = [];
     let reason = resolutionReason;
     if (fn !== null) {

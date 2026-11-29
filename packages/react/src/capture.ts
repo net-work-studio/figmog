@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import { chromium } from "playwright";
+import { chromium, type Page } from "playwright";
 import { sha256, stableJson } from "./digest.js";
 import { decodePng } from "./png.js";
 
@@ -68,6 +68,8 @@ export interface CaptureOptions {
   url: string;
   selector: string;
   viewport: Viewport;
+  /** When set, every main-frame navigation must stay on this origin. */
+  allowedOrigin?: string;
   /**
    * Chromium binary to launch. Defaults to `FIGMOG_SHOT_CHROMIUM` when set,
    * otherwise the build Playwright resolves from its install location (or
@@ -104,6 +106,35 @@ function playwrightVersion(): string {
   return pkg.version;
 }
 
+function watchCaptureOrigin(page: Page, allowedOrigin: string | undefined): () => void {
+  let escaped: string | undefined;
+  if (allowedOrigin !== undefined) {
+    const observe = (url: string): void => {
+      if (escaped === undefined && new URL(url).origin !== allowedOrigin) escaped = url;
+    };
+    // Observe each redirect hop, including hops that never commit a document.
+    page.on("request", (request) => {
+      if (!request.isNavigationRequest()) return;
+      let frame;
+      try {
+        frame = request.frame();
+      } catch {
+        // A new child frame may not exist yet. The main frame already exists.
+        return;
+      }
+      if (frame === page.mainFrame()) observe(request.url());
+    });
+    page.on("framenavigated", (frame) => {
+      if (frame === page.mainFrame()) observe(frame.url());
+    });
+  }
+  return () => {
+    if (escaped !== undefined) {
+      throw new Error(`navigation must stay on the dev server's origin (got ${JSON.stringify(escaped)})`);
+    }
+  };
+}
+
 /**
  * Captures the single element matching `selector` on `url` in headless
  * Chromium under the stable environment described by {@link CaptureSettings}.
@@ -125,17 +156,25 @@ export async function capture(options: CaptureOptions): Promise<CaptureResult> {
       viewport: { width: options.viewport.width, height: options.viewport.height },
     });
     const page = await context.newPage();
-    await page.goto(options.url, { waitUntil: "load" });
-    await page.addStyleTag({ content: DISABLE_MOTION_CSS });
-    await page.evaluate(async () => {
-      await document.fonts.ready;
-    });
-    const locator = page.locator(options.selector);
-    const count = await locator.count();
-    if (count !== 1) {
-      throw new SelectorMatchError(options.selector, count);
+    const checkOrigin = watchCaptureOrigin(page, options.allowedOrigin);
+    let png: Buffer;
+    try {
+      await page.goto(options.url, { waitUntil: "load" });
+      checkOrigin();
+      await page.addStyleTag({ content: DISABLE_MOTION_CSS });
+      await page.evaluate(async () => {
+        await document.fonts.ready;
+      });
+      const locator = page.locator(options.selector);
+      const count = await locator.count();
+      checkOrigin();
+      if (count !== 1) throw new SelectorMatchError(options.selector, count);
+      png = await locator.screenshot({ animations: "disabled", caret: "hide", scale: "css", type: "png" });
+    } catch (error) {
+      checkOrigin();
+      throw error;
     }
-    const png = await locator.screenshot({ animations: "disabled", caret: "hide", scale: "css", type: "png" });
+    checkOrigin();
     const { width, height } = decodePng(png);
     return {
       png,

@@ -5,12 +5,33 @@ import { markModule, type MarkSpec } from "../src/mark.js";
 
 const SPEC: MarkSpec = { exportName: "Card", figma: "component_set:abc", node: "10:1" };
 const ATTRS = ' data-figmog={"component_set:abc"} data-figmog-node={"10:1"}';
+const REACT_IMPORTS = 'import React, { memo, forwardRef } from "react"; ';
 
 function mark(code: string, specs: MarkSpec[] = [SPEC], file = "Card.tsx") {
   return markModule(code, file, specs);
 }
 
 describe("markModule", () => {
+  test("skips callbacks passed to wrappers without a React import binding", () => {
+    const cases = [
+      'const ui = { memo: (C) => () => <section><C/></section> }; export const Card = ui.memo(() => <article/>);',
+      'import { memo } from "./ui.js"; export const Card = memo(() => <article/>);',
+      'import * as React from "./ui.js"; export const Card = React.forwardRef(() => <article/>);',
+      'export const Card = memo(() => <article/>);',
+      'import React from "react"; const memo = "anything"; export const Card = React[memo](() => <article/>);',
+      'import React from "react"; const R = React; R.memo = wrap; export const Card = React.memo(() => <article/>);',
+      'import React, { memo } from "react"; React.memo = wrap; export const Card = memo(() => <article/>);',
+      'import { memo as wrap } from "react"; let alias = wrap; alias = other; export const Card = alias(() => <article/>);',
+      'import type { memo } from "react"; export const Card = memo(() => <article/>);',
+    ];
+    for (const code of cases) {
+      const outcome = mark(code);
+      assert.equal(outcome.code, null, code);
+      assert.deepEqual(outcome.marked, [], code);
+      assert.deepEqual(outcome.skipped.map(({ exportName }) => exportName), ["Card"], code);
+    }
+  });
+
   test("marks the root element of a function declaration, arrow and default export", () => {
     const cases: [string, string][] = [
       ["export function Card() { return <div className=\"c\">x</div>; }", `<div${ATTRS} className="c">x</div>`],
@@ -18,8 +39,8 @@ describe("markModule", () => {
       ["export const Card = (p: {a: string}) => <hr />;", `<hr${ATTRS} />`],
       ["export default function Card() { return <main/>; }", `<main${ATTRS}/>`],
       ["function Local() { return <i>é</i>; }\nexport { Local as Card };", `<i${ATTRS}>é</i>`],
-      ["export const Card = memo(forwardRef((p, ref) => <b ref={ref} />));", `<b${ATTRS} ref={ref} />`],
-      ["export const Card = React.memo(function Card() { return <p>x</p>; });", `<p${ATTRS}>x</p>`],
+      [REACT_IMPORTS + "export const Card = memo(forwardRef((p, ref) => <b ref={ref} />));", `<b${ATTRS} ref={ref} />`],
+      [REACT_IMPORTS + "export const Card = React.memo(function Card() { return <p>x</p>; });", `<p${ATTRS}>x</p>`],
     ];
     for (const [code, expected] of cases) {
       const outcome = mark(code);
@@ -39,7 +60,12 @@ describe("markModule", () => {
       "export default function Inner() { return <div/>; } export const Card = memo(Inner);",
       "function Inner() { return <div/>; } const Alias = Inner; export const Card = memo((Alias as typeof Inner)!);",
     ];
-    for (const code of cases) {
+    const aliases = [
+      'import { memo as wrap } from "react"; const alias = wrap; export const Card = alias(() => <div/>);',
+      'import * as R from "react"; const alias = R; export const Card = alias["forwardRef"](() => <div/>);',
+      'import { default as R } from "react"; const wrap = R.memo; export const Card = wrap(() => <div/>);',
+    ];
+    for (const code of [...cases.map((source) => REACT_IMPORTS + source), ...aliases]) {
       const outcome = mark(code);
       assert.deepEqual(outcome.skipped, [], code);
       assert.deepEqual(outcome.marked, ["Card"], code);
@@ -55,7 +81,8 @@ describe("markModule", () => {
       "export default function Card() { return <div/>; } export const Wrapped = React.memo(Card);",
     ];
     const specs = [SPEC, { exportName: "Wrapped", figma: "component:wrapped", node: "2:1" }];
-    for (const code of cases) {
+    for (const body of cases) {
+      const code = REACT_IMPORTS + body;
       const outcome = mark(code, specs);
       assert.equal(outcome.code, null, code);
       assert.deepEqual(outcome.marked, [], code);
@@ -66,7 +93,7 @@ describe("markModule", () => {
   });
 
   test("skips reassigned wrapper arguments and aliases without marking stale functions", async () => {
-    const functions = "function Initial() { return <div/>; } function Actual() { return <span/>; } ";
+    const functions = REACT_IMPORTS + "function Initial() { return <div/>; } function Actual() { return <span/>; } ";
     const cases = [
       "let Inner = Initial; Inner = Actual; export const Card = memo(Inner);",
       "var Inner = Initial; Inner = Actual; export const Card = React.forwardRef(Inner);",
@@ -98,7 +125,7 @@ describe("markModule", () => {
     }
     const source = functions + cases[0];
     const outcome = mark(source);
-    const compiled = await transformWithOxc(outcome.code ?? source, "Card.jsx", {
+    const compiled = await transformWithOxc((outcome.code ?? source).slice(REACT_IMPORTS.length), "Card.jsx", {
       jsx: { development: false, pragma: "h", runtime: "classic" },
     });
     const components = new Function("h", "memo", `${compiled.code.replace("export const Card", "const Card")}\n` +
@@ -119,7 +146,7 @@ describe("markModule", () => {
 
   test("follows stable mutable locals and ignores writes to their properties", () => {
     for (const declaration of ["let", "var"]) {
-      const outcome = mark(`function Inner() { return <div/>; } ${declaration} Alias = Inner; ` +
+      const outcome = mark(REACT_IMPORTS + `function Inner() { return <div/>; } ${declaration} Alias = Inner; ` +
         'Alias.displayName = "Card"; export const Card = memo(Alias);');
       assert.deepEqual(outcome.skipped, []);
       assert.deepEqual(outcome.marked, ["Card"]);
@@ -135,7 +162,7 @@ describe("markModule", () => {
       "const A = memo(B); const B = forwardRef(A); export const Card = memo(A);",
     ];
     for (const code of cases) {
-      const outcome = mark(code);
+      const outcome = mark(REACT_IMPORTS + code);
       assert.equal(outcome.code, null, code);
       assert.deepEqual(outcome.marked, [], code);
       assert.deepEqual(outcome.skipped, [{ exportName: "Card", reason: "not a function component" }], code);

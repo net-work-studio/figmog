@@ -2,8 +2,8 @@
 // manifest, for figmog's verification loop (NWS-2951). Each target names the
 // Figma node it implements, a route on the dev server and an explicit
 // locator; a capture fails unless the locator matches exactly one element.
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
 import { captureToDir, type CaptureManifest, type Viewport } from "./capture.js";
 import { stableJson } from "./digest.js";
 
@@ -132,9 +132,9 @@ export interface TargetResult {
 }
 
 /**
- * Captures one target at each viewport: `<outDir>/<target>-<W>x<H>.png` and
- * its `.manifest.json`, plus `<outDir>/<target>.target.json`. Fails (a
- * `SelectorMatchError`) when the locator matches no element or several.
+ * Captures one target at each viewport in a unique run directory, then
+ * publishes `<outDir>/<target>.target.json` with paths relative to the summary.
+ * Fails (`SelectorMatchError`) when the locator matches no element or several.
  */
 export async function captureTarget(options: TargetCaptureOptions): Promise<TargetResult> {
   const targets = parseTargets(await readFile(options.manifest, "utf8"), options.manifest);
@@ -151,25 +151,32 @@ export async function captureTarget(options: TargetCaptureOptions): Promise<Targ
   const url = resolved.href;
   const selector = locatorSelector(target.locator);
   const captures: TargetCapture[] = [];
-  for (const viewport of options.viewports ?? CONTRACT_VIEWPORTS) {
-    const { manifest, manifestPath, pngPath } = await captureToDir({
-      name: `${target.name}-${viewport.width}x${viewport.height}`,
-      outDir: options.outDir,
-      selector,
-      url,
-      viewport,
-      ...(options.executablePath === undefined ? {} : { executablePath: options.executablePath }),
-    });
-    captures.push({ manifest, manifestPath, pngPath, viewport });
-  }
   await mkdir(options.outDir, { recursive: true });
   const summaryPath = join(options.outDir, `${target.name}.target.json`);
-  await writeFile(
-    summaryPath,
-    stableJson({
+  const runDir = await mkdtemp(join(options.outDir, `${target.name}-`));
+  const runName = basename(runDir);
+  const occurrences = new Map<string, number>();
+  try {
+    for (const viewport of options.viewports ?? CONTRACT_VIEWPORTS) {
+      const prefix = `${target.name}-${viewport.width}x${viewport.height}`;
+      const occurrence = (occurrences.get(prefix) ?? 0) + 1;
+      occurrences.set(prefix, occurrence);
+      const { manifest, manifestPath, pngPath } = await captureToDir({
+        allowedOrigin: base.origin,
+        name: occurrence === 1 ? prefix : `${prefix}-${occurrence}`,
+        outDir: runDir,
+        selector,
+        url,
+        viewport,
+        ...(options.executablePath === undefined ? {} : { executablePath: options.executablePath }),
+      });
+      captures.push({ manifest, manifestPath, pngPath, viewport });
+    }
+    const stagedSummary = join(runDir, "summary.json");
+    await writeFile(stagedSummary, stableJson({
       captures: captures.map((c) => ({
-        image: c.manifest.image,
-        manifest: `${c.manifest.image.file.replace(/\.png$/, "")}.manifest.json`,
+        image: { ...c.manifest.image, file: `${runName}/${c.manifest.image.file}` },
+        manifest: `${runName}/${basename(c.manifestPath)}`,
         viewport: c.viewport,
       })),
       kind: "figmog-shot/target",
@@ -177,7 +184,13 @@ export async function captureTarget(options: TargetCaptureOptions): Promise<Targ
       target,
       url,
       version: 1,
-    }),
-  );
+    }));
+    // Readers see one complete generation. Keep earlier files available to
+    // readers that already opened a previous summary.
+    await rename(stagedSummary, summaryPath);
+  } catch (error) {
+    await rm(runDir, { recursive: true, force: true });
+    throw error;
+  }
   return { captures, selector, summaryPath, target, url };
 }

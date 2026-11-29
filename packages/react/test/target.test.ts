@@ -2,13 +2,16 @@
 // loop, driven by a target manifest with explicit locators.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer, type RequestListener } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { after, before, describe, test } from "node:test";
+import { basename, join } from "node:path";
+import { after, before, describe, test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { captureTarget, locatorSelector, parseTargets, SelectorMatchError } from "../src/index.js";
+import { sha256 } from "../src/digest.js";
 import { decodePng } from "../src/png.js";
 import { serveFixtures } from "./server.js";
 
@@ -39,6 +42,13 @@ after(async () => {
   await close();
   await rm(work, { recursive: true, force: true });
 });
+
+async function serve(t: TestContext, handler: RequestListener): Promise<string> {
+  const server = createServer(handler);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())));
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
 
 describe("target manifest", () => {
   test("parses and turns locators into selectors", () => {
@@ -97,12 +107,73 @@ describe("target manifest", () => {
 });
 
 describe("captureTarget", () => {
+  test("rejects cross-origin main-frame redirects, even when the chain returns to the dev server", async (t) => {
+    const card = '<article data-testid="card">Synthetic card</article>';
+    let dev = "";
+    const other = await serve(t, (request, response) => {
+      if (request.url === "/return") response.writeHead(302, { location: `${dev}/card` }).end();
+      else response.writeHead(200, { "content-type": "text/html" }).end(card);
+    });
+    let destination = `${other}/card`;
+    dev = await serve(t, (request, response) => {
+      if (request.url === "/card.html") response.writeHead(302, { location: destination }).end();
+      else response.writeHead(200, { "content-type": "text/html" }).end(`${card}<iframe src="${other}/frame"></iframe>`);
+    });
+    const outDir = join(work, "redirect");
+    const options = { baseUrl: dev, manifest, outDir, target: "card", viewports: [{ width: 390, height: 844 }] };
+    await assert.rejects(captureTarget(options), /navigation must stay on the dev server's origin/);
+    destination = `${other}/return`;
+    await assert.rejects(captureTarget(options), /navigation must stay on the dev server's origin/);
+    await assert.rejects(readFile(join(outDir, "card.target.json")), { code: "ENOENT" });
+
+    destination = "/card";
+    assert.equal((await captureTarget(options)).captures.length, 1);
+  });
+
+  test("a failed second viewport leaves the published summary, manifests and PNGs intact", async (t) => {
+    let rerun = false;
+    const dev = await serve(t, (_request, response) => {
+      const body = rerun
+        ? '<script>if (innerWidth > 600) document.write(\'<article data-testid="card">Changed desktop card</article>\')</script>'
+        : '<article data-testid="card">Original card</article>';
+      response.writeHead(200, { "content-type": "text/html" }).end(body);
+    });
+    const outDir = join(work, "rerun");
+    const options = { baseUrl: dev, manifest, outDir, target: "card" };
+    const first = await captureTarget(options);
+    const summary = await readFile(first.summaryPath);
+    const files = (await readdir(outDir, { recursive: true })).sort();
+    const manifests = await Promise.all(first.captures.map((c) => readFile(c.manifestPath)));
+
+    rerun = true;
+    await assert.rejects(captureTarget(options), (e: unknown) => e instanceof SelectorMatchError && e.count === 0);
+    assert.deepEqual(await readFile(first.summaryPath), summary);
+    for (const [i, c] of first.captures.entries()) {
+      assert.equal(sha256(await readFile(c.pngPath)), c.manifest.image.sha256);
+      assert.deepEqual(await readFile(c.manifestPath), manifests[i]);
+    }
+    assert.deepEqual((await readdir(outDir, { recursive: true })).sort(), files);
+
+    const desktop = { width: 1440, height: 900 };
+    const next = await captureTarget({ ...options, viewports: [desktop, desktop] });
+    assert.equal(next.summaryPath, first.summaryPath);
+    assert.notDeepEqual(await readFile(next.summaryPath), summary);
+    assert.equal(new Set(next.captures.map((c) => c.pngPath)).size, 2);
+    for (const c of next.captures) {
+      assert.ok(!first.captures.some((previous) => previous.pngPath === c.pngPath));
+      assert.equal(sha256(await readFile(c.pngPath)), c.manifest.image.sha256);
+    }
+    for (const c of first.captures) {
+      assert.equal(sha256(await readFile(c.pngPath)), c.manifest.image.sha256);
+    }
+  });
+
   test("returns one PNG of the component per contract viewport", async () => {
     const out = join(work, "card");
     const result = await captureTarget({ baseUrl: origin, manifest, outDir: out, target: "card" });
     assert.equal(result.url, `${origin}/card.html`);
     assert.deepEqual(
-      result.captures.map((c) => [c.viewport.width, c.pngPath.slice(out.length + 1)]),
+      result.captures.map((c) => [c.viewport.width, basename(c.pngPath)]),
       [
         [1440, "card-1440x900.png"],
         [390, "card-390x844.png"],
@@ -113,9 +184,21 @@ describe("captureTarget", () => {
       assert.equal(png.width, capture.manifest.image.width);
       assert.ok(png.width > 0 && png.width <= capture.viewport.width && png.height > 0);
     }
-    const summary = JSON.parse(await readFile(result.summaryPath, "utf8")) as Record<string, unknown>;
-    assert.equal(summary["kind"], "figmog-shot/target");
-    assert.deepEqual(summary["target"], MANIFEST.targets[0]);
+    const summary = JSON.parse(await readFile(result.summaryPath, "utf8")) as {
+      kind: string;
+      target: unknown;
+      captures: { image: { file: string; sha256: string }; manifest: string }[];
+    };
+    assert.equal(summary.kind, "figmog-shot/target");
+    assert.deepEqual(summary.target, MANIFEST.targets[0]);
+    assert.equal(summary.captures.length, result.captures.length);
+    for (const [i, entry] of summary.captures.entries()) {
+      const capture = result.captures[i];
+      assert.ok(capture);
+      assert.equal(join(out, entry.image.file), capture.pngPath);
+      assert.equal(join(out, entry.manifest), capture.manifestPath);
+      assert.equal(entry.image.sha256, capture.manifest.image.sha256);
+    }
   });
 
   test("fails on zero and on multiple matches, and on an unknown target", async () => {

@@ -2020,8 +2020,9 @@ download so a later opted-in request cannot return pre-refresh bytes.
   fingerprint differs, the subject is gone, or the row's scheme is
   stale); then a **hard byte quota** (`images::RENDER_CACHE_MAX_BYTES`,
   256 MiB of distinct blobs) removes the oldest remaining rows, still
-  valid or not, until the cache fits. A blob goes when no remaining row
-  references it. The version-change pass (§5) never touches these
+  valid or not, until the cache fits. Each fingerprinted download commits
+  its admission and evictions in the same transaction. A blob goes when
+  no remaining row references it. The version-change pass (§5) never touches these
   tables; `pull --fresh` wipes them with the rest of the store. Requested
   hits use keyed lookups; cache-only and fills-only calls never scan the
   index for orphans. Write maintenance validates the full index, even at
@@ -3180,8 +3181,8 @@ it in the mirror, `data-figmog-node="<node id>"`, on its root element. The
 transform runs before JSX compilation (`enforce: "pre"`), parses the module
 with Vite's own parser, and finds the export (function declaration, arrow
 or function expression, `export { Local as Name }`, `export default
-function Name`, `memo(...)`/`forwardRef(...)` wrappers, including local
-identifiers passed to them) and every value its own body returns. It follows
+function Name`, `memo(...)`/`forwardRef(...)` wrappers that resolve to React
+imports, including local identifiers passed to them) and every value its own body returns. It follows
 local bindings only when the module contains no writes or repeated declarations
 for their names, including every binding followed through an alias chain.
 This conservative check includes closures and shadowed names; uncertain
@@ -3268,11 +3269,13 @@ characters), and a `locator` that is not exactly one of `testid`
 (→ `[data-testid="…"]`) or `css` are errors naming
 the JSON path. `captureTarget` (API) / `figmog-shot target --manifest …
 --target … --base-url … --out …` (CLI, `--viewport WxH` repeatable)
-checks the resolved URL stays on the base URL's origin, then captures the
-target with the screenshot runner at the v1 contract viewports
-(1440×900 and 390×844, light) — `<target>-<W>x<H>.png` with its capture
-manifest, plus `<target>.target.json` — and fails on zero or several
-matches (`SelectorMatchError`, exit 1).
+requires the resolved URL and main-frame navigation, including redirects,
+to stay on the base URL's origin. It captures the target at the v1 contract
+viewports (1440×900 and 390×844, light), writing `<target>-<W>x<H>.png` and
+its capture manifest in a unique run directory. It atomically replaces
+`<target>.target.json` after all viewports succeed. Artifact paths in the
+summary are relative to that file. The locator must match exactly one
+element (`SelectorMatchError`, exit 1).
 
 **Tests.** `packages/react/test/mark.test.ts` (export forms, branches,
 every skip reason, determinism), `test/plugin.test.ts` (a real Vite dev

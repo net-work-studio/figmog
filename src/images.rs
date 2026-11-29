@@ -16,8 +16,8 @@
 //! node's subtree plus the render settings — in the `render_index` /
 //! `render_blobs` tables, and stays a hit across file versions until the
 //! fingerprint changes. Those rows are outside the version-change
-//! eviction; [`plan_render_eviction`] removes orphans and enforces a byte
-//! quota instead. Off by default: see `docs/SPEC.md` §15.
+//! eviction. Each admission removes orphaned rows and enforces a byte
+//! quota in the same transaction. Off by default: see `docs/SPEC.md` §15.
 //!
 //! **Two-step call shape.** [`scan`] (read-only, against already-open
 //! table readers) then [`resolve`] (network + cache-write, against
@@ -98,8 +98,7 @@ pub struct RenderPolicy {
     /// after success. Fills are content-addressed and unaffected.
     pub refresh: bool,
     /// Hard byte quota for fingerprint-indexed render bytes, enforced
-    /// after every opted-in request that wrote or found something to
-    /// evict.
+    /// in the transaction that admits each fingerprinted render.
     pub max_bytes: u64,
 }
 
@@ -433,89 +432,109 @@ pub fn plan_render_eviction(
     orphans: &BTreeSet<String>,
     max_bytes: u64,
 ) -> RenderEviction {
-    let mut order: Vec<&RenderIndexRec> = index.values().collect();
-    order.sort_by(|a, b| {
-        a.seq
-            .cmp(&b.seq)
-            .then_with(|| a.fingerprint.cmp(&b.fingerprint))
-    });
-
-    let mut evicted: Vec<&RenderIndexRec> = Vec::new();
-    let mut live: Vec<&RenderIndexRec> = Vec::new();
-    for row in order {
-        if orphans.contains(&row.fingerprint) {
-            evicted.push(row);
-        } else {
-            live.push(row);
-        }
-    }
-
-    // Distinct blob -> (byte length, referencing rows).
-    let mut refs: BTreeMap<&str, (u64, usize)> = BTreeMap::new();
-    for row in &live {
-        refs.entry(row.sha256.as_str())
-            .or_insert((row.byte_len, 0))
-            .1 += 1;
-    }
-    let mut total: u64 = refs.values().map(|(len, _)| *len).sum();
-    let mut live = live.into_iter();
-    while total > max_bytes {
-        let Some(row) = live.next() else { break };
-        evicted.push(row);
-        if let Some(entry) = refs.get_mut(row.sha256.as_str()) {
-            entry.1 -= 1;
-            if entry.1 == 0 {
-                total -= entry.0;
-            }
-        }
-    }
-
-    let blobs: BTreeSet<String> = evicted
-        .iter()
-        .map(|row| row.sha256.clone())
-        .filter(|sha| refs.get(sha.as_str()).is_none_or(|(_, count)| *count == 0))
-        .collect();
-    RenderEviction {
-        index: evicted.iter().map(|row| row.fingerprint.clone()).collect(),
-        blobs: blobs.into_iter().collect(),
-    }
+    let mut plan = RenderEviction::default();
+    RenderCache::new(index.clone()).prune(orphans, max_bytes, &mut plan);
+    plan.blobs.sort_unstable();
+    plan
 }
 
-/// Update the index and reference counts captured by `scan`. The caller
-/// commits this eviction alongside the replacement so an interrupted
-/// batch cannot leave behind old index rows or unreferenced blobs.
-fn replace_render_index(
-    index: &mut BTreeMap<String, RenderIndexRec>,
-    orphans: &mut BTreeSet<String>,
-    blob_refs: &mut BTreeMap<String, usize>,
-    mut invalidated: Vec<String>,
-    replacement: Option<&RenderIndexRec>,
-) -> RenderEviction {
-    let mut removed = Vec::new();
-    if let Some(row) = replacement {
-        invalidated.retain(|fp| fp != &row.fingerprint);
-        orphans.remove(&row.fingerprint);
-        *blob_refs.entry(row.sha256.clone()).or_default() += 1;
-        removed.extend(index.insert(row.fingerprint.clone(), row.clone()));
-    }
-    for fp in &invalidated {
-        orphans.remove(fp);
-        removed.extend(index.remove(fp));
+/// In-memory index metadata for this writer. Track the oldest entries and
+/// distinct bytes incrementally so enforcing the quota after each render
+/// does not rescan the cache for each download.
+#[derive(Default)]
+struct RenderCache {
+    index: BTreeMap<String, RenderIndexRec>,
+    by_age: BTreeSet<(u64, String)>,
+    /// Blob digest -> (byte length, referencing rows).
+    blob_refs: BTreeMap<String, (u64, usize)>,
+    bytes: u128,
+}
+
+impl RenderCache {
+    fn new(index: BTreeMap<String, RenderIndexRec>) -> Self {
+        let mut cache = Self::default();
+        for (fp, row) in index {
+            cache.insert(fp, row);
+        }
+        cache
     }
 
-    let mut blobs = Vec::new();
-    for row in removed {
-        let refs = blob_refs.get_mut(&row.sha256).expect("indexed blob");
-        *refs -= 1;
-        if *refs == 0 {
-            blob_refs.remove(&row.sha256);
+    fn insert(&mut self, fp: String, row: RenderIndexRec) {
+        let refs = self
+            .blob_refs
+            .entry(row.sha256.clone())
+            .or_insert((row.byte_len, 0));
+        if refs.1 == 0 {
+            self.bytes += u128::from(refs.0);
+        }
+        refs.1 += 1;
+        self.by_age.insert((row.seq, fp.clone()));
+        self.index.insert(fp, row);
+    }
+
+    fn remove(&mut self, fp: &str, blobs: &mut Vec<String>) -> bool {
+        let Some((fp, row)) = self.index.remove_entry(fp) else {
+            return false;
+        };
+        self.by_age.remove(&(row.seq, fp));
+        let refs = self.blob_refs.get_mut(&row.sha256).expect("indexed blob");
+        refs.1 -= 1;
+        if refs.1 == 0 {
+            self.bytes -= u128::from(refs.0);
+            self.blob_refs.remove(&row.sha256);
             blobs.push(row.sha256);
         }
+        true
     }
-    blobs.sort();
-    RenderEviction {
-        index: invalidated,
-        blobs,
+
+    fn evict(&mut self, fp: String, plan: &mut RenderEviction) {
+        if self.remove(&fp, &mut plan.blobs) {
+            plan.index.push(fp);
+        }
+    }
+
+    fn replace(
+        &mut self,
+        orphans: &mut BTreeSet<String>,
+        invalidated: Vec<String>,
+        replacement: Option<&RenderIndexRec>,
+    ) -> RenderEviction {
+        let mut plan = RenderEviction::default();
+        if let Some(row) = replacement {
+            orphans.remove(&row.fingerprint);
+            self.remove(&row.fingerprint, &mut plan.blobs);
+            self.insert(row.fingerprint.clone(), row.clone());
+            plan.blobs.retain(|sha| sha != &row.sha256);
+        }
+        for fp in invalidated {
+            if replacement.is_some_and(|row| row.fingerprint == fp) {
+                continue;
+            }
+            orphans.remove(&fp);
+            self.evict(fp, &mut plan);
+        }
+        plan
+    }
+
+    fn prune(&mut self, orphans: &BTreeSet<String>, max_bytes: u64, plan: &mut RenderEviction) {
+        if !orphans.is_empty() {
+            let orphans: Vec<_> = self
+                .by_age
+                .iter()
+                .filter(|(_, fp)| orphans.contains(fp))
+                .map(|(_, fp)| fp.clone())
+                .collect();
+            for fp in orphans {
+                self.evict(fp, plan);
+            }
+        }
+        while self.bytes > u128::from(max_bytes) {
+            let (_, fp) = self
+                .by_age
+                .first()
+                .expect("bytes belong to an indexed render");
+            self.evict(fp.clone(), plan);
+        }
     }
 }
 
@@ -907,7 +926,7 @@ pub fn scan_split<R: Readable>(
 /// With render reuse opted in (the policy `scan` captured), a fetched
 /// render that has a fingerprint is stored as a fingerprinted render
 /// rather than a per-version row, and the render cache's eviction plan
-/// ([`plan_render_eviction`]) is applied afterwards.
+/// is committed alongside each fingerprinted render.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve<P: Push<Keyed<Id, Rec>>>(
     st: &mut KeyedStream<Id, Rec, P>,
@@ -927,7 +946,7 @@ pub fn resolve<P: Push<Keyed<Id, Rec>>>(
         mut fill_hits,
         policy,
         render_fps,
-        mut render_index,
+        render_index,
         mut orphans,
         #[cfg(test)]
             fingerprint_work: _,
@@ -935,19 +954,19 @@ pub fn resolve<P: Push<Keyed<Id, Rec>>>(
     // Fingerprinted renders written by this call (NWS-2958) get insertion
     // sequence numbers after every stored row's.
     let mut next_seq = render_index.values().map(|row| row.seq).max().unwrap_or(0) + 1;
-    let mut wrote_fingerprinted = false;
     let scale_m = scale_milli(scale);
-    let mut blob_refs = BTreeMap::new();
     let mut refresh_fps: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (fp, row) in &render_index {
-        *blob_refs.entry(row.sha256.clone()).or_default() += 1;
-        if policy.refresh && row.format == format && row.scale_milli == scale_m {
-            refresh_fps
-                .entry(row.subject.clone())
-                .or_default()
-                .push(fp.clone());
+    if policy.refresh {
+        for (fp, row) in &render_index {
+            if row.format == format && row.scale_milli == scale_m {
+                refresh_fps
+                    .entry(row.subject.clone())
+                    .or_default()
+                    .push(fp.clone());
+            }
         }
     }
+    let mut render_cache = RenderCache::new(render_index);
     let unavailable_reason = if file_key.is_none() {
         NO_FILE_KEY_MSG
     } else {
@@ -1016,17 +1035,24 @@ pub fn resolve<P: Push<Keyed<Id, Rec>>>(
                                             next_seq += 1;
                                             row
                                         });
-                                        let evict = replace_render_index(
-                                            &mut render_index,
+                                        let mut evict = render_cache.replace(
                                             &mut orphans,
-                                            &mut blob_refs,
                                             refresh_fps.remove(id).unwrap_or_default(),
                                             replacement.as_ref(),
                                         );
-                                        // Commit both representations and any displaced
-                                        // blobs before starting the next download.
+                                        if replacement.is_some() {
+                                            render_cache.prune(
+                                                &std::mem::take(&mut orphans),
+                                                policy.max_bytes,
+                                                &mut evict,
+                                            );
+                                        }
+                                        // Commit the refresh and quota evictions together,
+                                        // before starting the next download.
                                         st.wtx(|tx| {
-                                            if let Some(row) = &replacement {
+                                            if let Some(row) = &replacement
+                                                && render_cache.index.contains_key(&row.fingerprint)
+                                            {
                                                 upsert_render(tx, row, &bytes);
                                             }
                                             if replacement.is_none() || policy.refresh {
@@ -1045,7 +1071,6 @@ pub fn resolve<P: Push<Keyed<Id, Rec>>>(
                                             }
                                             evict_render(tx, evict);
                                         });
-                                        wrote_fingerprinted |= replacement.is_some();
                                         ImageItem {
                                             subject: id.clone(),
                                             kind: RENDER,
@@ -1096,9 +1121,10 @@ pub fn resolve<P: Push<Keyed<Id, Rec>>>(
         }
     }
 
-    // General render cache upkeep remains an opted-in policy.
-    if wrote_fingerprinted || !orphans.is_empty() {
-        let plan = plan_render_eviction(&render_index, &orphans, policy.max_bytes);
+    // A request can find stale rows even when no download is admitted.
+    if !orphans.is_empty() {
+        let mut plan = RenderEviction::default();
+        render_cache.prune(&orphans, policy.max_bytes, &mut plan);
         if !plan.index.is_empty() || !plan.blobs.is_empty() {
             st.wtx(|tx| evict_render(tx, plan));
         }
@@ -1281,11 +1307,12 @@ fn upsert_render<P: Push<Keyed<Id, Rec>>>(
 
 fn evict_render<P: Push<Keyed<Id, Rec>>>(
     tx: &mut KeyedTx<'_, '_, '_, Id, Rec, P>,
-    plan: RenderEviction,
+    mut plan: RenderEviction,
 ) {
     for fp in plan.index {
         tx.remove(&Id::RenderIndex(fp));
     }
+    plan.blobs.sort_unstable();
     for sha in plan.blobs {
         tx.remove(&Id::RenderBlob(sha));
     }
@@ -3252,6 +3279,49 @@ mod tests {
         let mut subjects: Vec<String> = index_rows!(st).into_iter().map(|r| r.subject).collect();
         subjects.sort();
         assert_eq!(subjects, ids(&["1:1", "4:1"]), "now 2:1 was oldest");
+    }
+
+    #[test]
+    fn interrupted_batch_leaves_the_render_cache_within_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let mut st = crate::open_store!(&db);
+        mirror!(st, &Design::default());
+        let script = Script::new();
+        let policy = RenderPolicy {
+            max_bytes: 4,
+            ..reuse()
+        };
+        let old = ids(&["1:1"]);
+        answer(&script, &old, "a");
+        let seed = scan_and_resolve!(st, Some(&script), &url_bytes, &old, "png", None, policy);
+        assert!(seed[0].error.is_none());
+
+        let frames = ids(&["2:1", "4:1"]);
+        let interrupt = |url: &str| {
+            if url == "https://s3/4:1-b.png" {
+                panic!("second render interrupted");
+            }
+            url_bytes(url)
+        };
+        answer(&script, &frames, "b");
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            scan_and_resolve!(st, Some(&script), &interrupt, &frames, "png", None, policy)
+        }))
+        .unwrap_err();
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"second render interrupted")
+        );
+        drop(st);
+
+        let mut st = crate::open_store!(&db);
+        let items = scan_and_resolve!(st, None, &url_bytes, &frames[..1], "png", None, policy);
+        assert!(items[0].cached);
+        assert_eq!(blob_keys!(st), [render_blob_digest(&items[0].bytes)]);
+        let rows = index_rows!(st);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].subject, "2:1");
     }
 
     // -- eviction planning --
