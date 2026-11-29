@@ -2,10 +2,10 @@
 // manifest, for figmog's verification loop (NWS-2951). Each target names the
 // Figma node it implements, a route on the dev server and an explicit
 // locator; a capture fails unless the locator matches exactly one element.
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { captureToDir, type CaptureManifest, type Viewport } from "./capture.js";
-import { stableJson } from "./digest.js";
+import { sha256, stableJson } from "./digest.js";
 
 /** The manifest's file name at the project root. */
 export const TARGETS_FILE = "figmog.targets.json";
@@ -131,9 +131,28 @@ export interface TargetResult {
   summaryPath: string;
 }
 
+async function publishGeneration(stagedDir: string, generationDir: string, captures: readonly TargetCapture[]): Promise<void> {
+  try {
+    await rename(stagedDir, generationDir);
+  } catch (error) {
+    const existing = await lstat(generationDir).catch(() => undefined);
+    if (!existing?.isDirectory()) throw error;
+    // Another run already published this generation. Verify its artifacts
+    // before pointing the summary at them.
+    for (const { manifest, manifestPath, pngPath } of captures) {
+      const savedManifest = await readFile(manifestPath, "utf8");
+      if (savedManifest !== stableJson(manifest)
+        || sha256(await readFile(pngPath)) !== manifest.image.sha256) {
+        throw new Error(`capture generation ${JSON.stringify(generationDir)} contains different artifacts`);
+      }
+    }
+  }
+}
+
 /**
- * Captures one target at each viewport in a unique run directory, then
- * publishes `<outDir>/<target>.target.json` with paths relative to the summary.
+ * Stages one capture per viewport, then publishes or reuses a directory
+ * named by the capture manifests' digest. Replaces
+ * `<outDir>/<target>.target.json` with paths relative to that summary.
  * Fails (`SelectorMatchError`) when the locator matches no element or several.
  */
 export async function captureTarget(options: TargetCaptureOptions): Promise<TargetResult> {
@@ -153,10 +172,11 @@ export async function captureTarget(options: TargetCaptureOptions): Promise<Targ
   const captures: TargetCapture[] = [];
   await mkdir(options.outDir, { recursive: true });
   const summaryPath = join(options.outDir, `${target.name}.target.json`);
-  const runDir = await mkdtemp(join(options.outDir, `${target.name}-`));
-  const runName = basename(runDir);
+  const attemptDir = await mkdtemp(join(options.outDir, `.${target.name}-`));
+  const stagedDir = join(attemptDir, "captures");
   const occurrences = new Map<string, number>();
   try {
+    await mkdir(stagedDir);
     for (const viewport of options.viewports ?? CONTRACT_VIEWPORTS) {
       const prefix = `${target.name}-${viewport.width}x${viewport.height}`;
       const occurrence = (occurrences.get(prefix) ?? 0) + 1;
@@ -164,7 +184,7 @@ export async function captureTarget(options: TargetCaptureOptions): Promise<Targ
       const { manifest, manifestPath, pngPath } = await captureToDir({
         allowedOrigin: base.origin,
         name: occurrence === 1 ? prefix : `${prefix}-${occurrence}`,
-        outDir: runDir,
+        outDir: stagedDir,
         selector,
         url,
         viewport,
@@ -172,11 +192,22 @@ export async function captureTarget(options: TargetCaptureOptions): Promise<Targ
       });
       captures.push({ manifest, manifestPath, pngPath, viewport });
     }
-    const stagedSummary = join(runDir, "summary.json");
+    // The manifests include the filenames, viewport and capture settings,
+    // and the SHA-256 of every PNG.
+    const manifests = Object.fromEntries(captures.map((c) => [basename(c.manifestPath), c.manifest]));
+    const digest = sha256(Buffer.from(stableJson(manifests)));
+    const generationName = `${target.name}-${digest}`;
+    const generationDir = join(options.outDir, generationName);
+    const published = captures.map((c) => ({
+      ...c,
+      manifestPath: join(generationDir, basename(c.manifestPath)),
+      pngPath: join(generationDir, c.manifest.image.file),
+    }));
+    const stagedSummary = join(attemptDir, "summary.json");
     await writeFile(stagedSummary, stableJson({
-      captures: captures.map((c) => ({
-        image: { ...c.manifest.image, file: `${runName}/${c.manifest.image.file}` },
-        manifest: `${runName}/${basename(c.manifestPath)}`,
+      captures: published.map((c) => ({
+        image: { ...c.manifest.image, file: `${generationName}/${c.manifest.image.file}` },
+        manifest: `${generationName}/${basename(c.manifestPath)}`,
         viewport: c.viewport,
       })),
       kind: "figmog-shot/target",
@@ -187,10 +218,10 @@ export async function captureTarget(options: TargetCaptureOptions): Promise<Targ
     }));
     // Readers see one complete generation. Keep earlier files available to
     // readers that already opened a previous summary.
+    await publishGeneration(stagedDir, generationDir, published);
     await rename(stagedSummary, summaryPath);
-  } catch (error) {
-    await rm(runDir, { recursive: true, force: true });
-    throw error;
+    return { captures: published, selector, summaryPath, target, url };
+  } finally {
+    await rm(attemptDir, { recursive: true, force: true });
   }
-  return { captures, selector, summaryPath, target, url };
 }

@@ -3271,11 +3271,13 @@ the JSON path. `captureTarget` (API) / `figmog-shot target --manifest …
 --target … --base-url … --out …` (CLI, `--viewport WxH` repeatable)
 requires the resolved URL and main-frame navigation, including redirects,
 to stay on the base URL's origin. It captures the target at the v1 contract
-viewports (1440×900 and 390×844, light), writing `<target>-<W>x<H>.png` and
-its capture manifest in a unique run directory. It atomically replaces
-`<target>.target.json` after all viewports succeed. Artifact paths in the
-summary are relative to that file. The locator must match exactly one
-element (`SelectorMatchError`, exit 1).
+viewports (1440×900 and 390×844, light), staging `<target>-<W>x<H>.png` and
+its capture manifest in a temporary directory. After all viewports succeed,
+it publishes or reuses a directory named by the digest of the capture
+manifests, which include the PNG hashes. It then atomically replaces
+`<target>.target.json`. Artifact paths in the summary are relative to that
+file. The locator must match exactly one element (`SelectorMatchError`,
+exit 1).
 
 **Tests.** `packages/react/test/mark.test.ts` (export forms, branches,
 every skip reason, determinism), `test/plugin.test.ts` (a real Vite dev

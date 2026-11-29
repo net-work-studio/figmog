@@ -123,8 +123,9 @@ node dist/src/cli.js target --manifest figmog.targets.json --target pricing-pro 
 ```
 
 writes `pricing-pro-1440x900.png` and `pricing-pro-390x844.png` with their
-capture manifests in a unique run directory under `shots/`. Use `--viewport
-WxH` to override the contract viewports. Once every viewport succeeds, the
+capture manifests in a directory named by the digest of the manifests and
+PNG hashes. Identical captures reuse that directory. Use `--viewport WxH`
+to override the contract viewports. Once every viewport succeeds, the
 command replaces `shots/pricing-pro.target.json` and prints that path. The
 summary's artifact paths are relative to the summary. The command exits 1
 if the locator matches zero or multiple elements or a main-frame navigation

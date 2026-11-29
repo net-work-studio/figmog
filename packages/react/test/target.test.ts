@@ -107,6 +107,43 @@ describe("target manifest", () => {
 });
 
 describe("captureTarget", () => {
+  test("reuses identical evidence and publishes a new generation only when captures change", async (t) => {
+    let label = "Original card";
+    const dev = await serve(t, (_request, response) => {
+      response.writeHead(200, { "content-type": "text/html" }).end(`<article data-testid="card">${label}</article>`);
+    });
+    const outDir = join(work, "stable-rerun");
+    const options = { baseUrl: dev, manifest, outDir, target: "card", viewports: [{ width: 390, height: 844 }] };
+    const first = await captureTarget(options);
+    const original = first.captures[0];
+    assert.ok(original);
+    const originalPng = await readFile(original.pngPath);
+    const originalManifest = await readFile(original.manifestPath);
+    const summary = await readFile(first.summaryPath, "utf8");
+    const files = (await readdir(outDir, { recursive: true })).sort();
+
+    const second = await captureTarget(options);
+    const repeated = second.captures[0];
+    assert.ok(repeated);
+    assert.deepEqual(await readFile(repeated.pngPath), originalPng);
+    assert.deepEqual(await readFile(repeated.manifestPath), originalManifest);
+    assert.equal(await readFile(second.summaryPath, "utf8"), summary);
+    assert.deepEqual(second.captures, first.captures);
+    assert.deepEqual((await readdir(outDir, { recursive: true })).sort(), files);
+
+    label = "Changed card";
+    const [third, concurrent] = await Promise.all([captureTarget(options), captureTarget(options)]);
+    const changed = third.captures[0];
+    assert.ok(changed);
+    assert.notEqual(changed.manifest.image.sha256, original.manifest.image.sha256);
+    assert.notEqual(changed.pngPath, original.pngPath);
+    assert.deepEqual(third.captures, concurrent.captures);
+    assert.notEqual(await readFile(third.summaryPath, "utf8"), summary);
+    assert.equal((await readdir(outDir, { withFileTypes: true })).filter((entry) => entry.isDirectory()).length, 2);
+    assert.deepEqual(await readFile(original.pngPath), originalPng);
+    assert.deepEqual(await readFile(original.manifestPath), originalManifest);
+  });
+
   test("rejects cross-origin main-frame redirects, even when the chain returns to the dev server", async (t) => {
     const card = '<article data-testid="card">Synthetic card</article>';
     let dev = "";
