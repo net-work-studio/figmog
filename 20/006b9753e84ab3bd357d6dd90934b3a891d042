@@ -1,0 +1,33 @@
+packages/react/test/plugin.test.ts
+  s_077706d087ee65::t_687378b1afa7ec 466-487
+docs/SPEC.md
+  s_077706d087ee65::t_9810392c24308c 1993-1996,3271,3273-3274
+packages/react/README.md
+  s_077706d087ee65::t_3431a37062c560 95-97
+src/images.rs
+  s_077706d087ee65::t_58e655f35a9df3 710-711,934,982,3241-3245,3248-3260,3263-3273
+  s_077706d087ee65::t_481e534e092b88 204-208,252-253,935-940,983,3246-3247,3261-3262,3274-3277,3295-3298
+  s_077706d087ee65::t_6395f59d89ec38 49,79,169-170,173,200-203,209-212,216-217,250-251,254-255,258,264,267,274-275,279,284,287-293,367-371,375,380-381,387-390,396-400,413
+  s_077706d087ee65::t_d846ad143c3dec 3278-3294,3299-3309
+  s_077706d087ee65::t_2c0d348575f768 3310
+packages/react/src/vite.ts
+  s_077706d087ee65::t_c44a6af887bfed 4,11,95-97,144-146,158
+packages/react/src/bridge.ts
+  s_077706d087ee65::t_f9d9e8d51ad87e 240,267
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "20006b9753e84ab3bd357d6dd90934b3a891d042",
+  "prompts": {},
+  "sessions": {
+    "s_077706d087ee65": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a226f8-f8cf-7993-a33a-87ea38b4f31b",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "az3ta <24527778+az3ta@users.noreply.github.com>"
+    }
+  }
+}
