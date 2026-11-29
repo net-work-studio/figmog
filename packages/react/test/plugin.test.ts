@@ -463,6 +463,28 @@ describe("bridge", () => {
     }
   });
 
+  test("preserves configured CORS for Vite modules and assets with the bridge enabled", async (t) => {
+    const origin = "http://backend.example.test:8080";
+    const isolate = await createServer(config({ attributes: false }, {
+      server: { cors: { origin }, host: "127.0.0.1", port: 0 },
+    }));
+    t.after(() => isolate.close());
+    await isolate.listen();
+    const { port: isolatedPort } = isolate.httpServer?.address() as AddressInfo;
+    const url = `http://127.0.0.1:${isolatedPort}`;
+    for (const path of ["/@vite/client", "/src/main.jsx", "/fake-nodes.json"]) {
+      const response = await fetch(`${url}${path}`, { headers: { origin } });
+      assert.equal(response.status, 200, path);
+      assert.equal(response.headers.get("access-control-allow-origin"), origin, path);
+      assert.doesNotMatch(await response.text(), /window\.__FIGMOG_BRIDGE__/);
+    }
+    const html = await fetch(`${url}/`, { headers: { origin } });
+    assert.equal(html.status, 403);
+    assert.equal(html.headers.get("access-control-allow-origin"), null);
+    assert.equal(html.headers.get("cache-control"), "no-store");
+    assert.doesNotMatch(await html.text(), /window\.__FIGMOG_BRIDGE__/);
+  });
+
   test("a browser startup failure releases the fixture server and exits", async () => {
     const missing = join(work, "missing-chromium");
     const env: NodeJS.ProcessEnv = {

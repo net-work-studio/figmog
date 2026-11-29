@@ -237,7 +237,7 @@ export function removeCorsHeaders(response: ServerResponse): void {
 type ResponseHeaders = OutgoingHttpHeaders | OutgoingHttpHeader[];
 
 /** Protect HTML credentials when headers are committed, after Vite's own headers. */
-export function protectHtmlResponse(response: ServerResponse): void {
+export function protectHtmlResponse(response: ServerResponse, crossOrigin: boolean): void {
   const writeHead = response.writeHead.bind(response);
   response.writeHead = (status: number, reasonOrHeaders?: string | ResponseHeaders, headers?: ResponseHeaders) => {
     let outgoing = typeof reasonOrHeaders === "string" || reasonOrHeaders === undefined ? headers : reasonOrHeaders;
@@ -264,6 +264,7 @@ export function protectHtmlResponse(response: ServerResponse): void {
       outgoing = Array.isArray(supplied)
         ? supplied.filter((_, i) => keep(String(supplied[i - i % 2])))
         : Object.fromEntries(entries.filter(([name]) => keep(name)));
+      if (crossOrigin) return writeHead(403, outgoing);
     }
     return typeof reasonOrHeaders === "string"
       ? writeHead(status, reasonOrHeaders, outgoing)

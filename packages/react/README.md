@@ -92,9 +92,9 @@ so it is not a boundary on its own):
   `localhost`, `127.0.0.1` or `[::1]`;
 - `Origin` must be the dev page's own origin — another local dev server's
   page is refused, and the CORS headers Vite adds for localhost origins are
-  removed from every answer; cross-origin dev-page requests are also refused
-  before the HTML can expose its session token. Successful HTML responses
-  also strip CORS permissions and send `Cache-Control: no-store`;
+  removed from every answer. Cross-origin HTML requests receive 403 without
+  token injection. HTML responses strip CORS permissions and send
+  `Cache-Control: no-store`. Other assets follow Vite's configured CORS policy;
 - read tools and `figmog_images` only — no `figmog_sync`/`figmog_open`,
   `figmog_files`, internal write tools or desktop-proxy tools;
 - only this project's Figma files (figmog.toml `[files]`);

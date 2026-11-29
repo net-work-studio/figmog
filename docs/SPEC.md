@@ -1990,9 +1990,10 @@ download so a later opted-in request cannot return pre-refresh bytes.
 
 - **Fingerprint** (`images::render_fingerprint`, computed lazily at
   render time from the mirror, never during a pull): SHA-256 over the
-  fingerprint-scheme version (`images::RENDER_FINGERPRINT_SCHEME`, 1),
-  format, scale and three parts: (1) the node's subtree — every node's
-  stored canonical raw JSON in preorder and child order, as nested
+  fingerprint-scheme version (`images::RENDER_FINGERPRINT_SCHEME`, 2),
+  format, scale and a memoized 32-byte digest of three parts: (1) the node's
+  subtree digest — every node's stored canonical raw JSON streamed in
+  preorder and child order, as nested
   `[raw, [children…]]` arrays; instance children arrive expanded in the
   REST response, variable and style values are baked into raw properties,
   image fills are referenced by content hash and fonts are named in text
@@ -3267,12 +3268,10 @@ anything is forwarded:
   another local dev server's page (another project) can send a request:
   the bridge refuses it and removes the CORS headers from every answer, so
   no other origin can read one. With the bridge enabled, cross-origin
-  requests for dev pages and assets are refused before HTML rendering,
-  removing any CORS headers Vite already added. Another localhost origin
-  cannot read the HTML's injected session token. Successful HTML responses
+  HTML requests skip token injection and receive a 403. HTML responses
   remove CORS permissions and send `Cache-Control: no-store` when headers
-  are committed, including headers supplied by later middleware. A cached
-  dev-page response cannot expose its token to another origin.
+  are committed, including headers supplied by later middleware. Other
+  assets follow Vite's configured CORS policy.
 - **Allowlist.** The 18 local reads (§6 "Read adapters") plus
   `figmog_images` (renders; `refresh: true` refused). Not `figmog_open`,
   `figmog_sync`, `figmog_files`, the internal write tools, `tools/list`

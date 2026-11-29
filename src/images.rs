@@ -46,6 +46,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use fold::pipeline::terminal::{MultimapReader, TableReader};
 use fold::pipeline::{Keyed, Push};
 use fold::stream::{KeyedStream, KeyedTx, Readable};
+use ring::digest::{Context, SHA256, SHA256_OUTPUT_LEN};
 use serde_json::{Value, json};
 
 use crate::api::{ApiError, FigmaApi};
@@ -75,7 +76,7 @@ pub const RENDER_PIN_GENERATION: u32 = 2;
 /// fingerprint and stored on every [`RenderIndexRec`]. Bump it whenever
 /// what [`render_fingerprint`] hashes changes: every row stored under an
 /// older scheme then reads as an orphan and is evicted, never served.
-pub const RENDER_FINGERPRINT_SCHEME: u32 = 1;
+pub const RENDER_FINGERPRINT_SCHEME: u32 = 2;
 
 /// Default hard byte quota for fingerprint-indexed render bytes
 /// (`render_blobs`, NWS-2958): 256 MiB. Counts each distinct blob once.
@@ -165,11 +166,11 @@ macro_rules! with_scan_readers {
 /// shows (NWS-2958), as SHA-256 hex — or `None` when figmog can't vouch
 /// for one, and the render falls back to plain per-version caching.
 ///
-/// Hashed, together with [`RENDER_FINGERPRINT_SCHEME`], `format` and
-/// `scale_milli`:
+/// A fixed-size digest of the following is hashed together with
+/// [`RENDER_FINGERPRINT_SCHEME`], `format` and `scale_milli`:
 ///
 /// - **the subtree**: every node's stored canonical raw JSON
-///   ([`NodeRec::raw`]), in preorder and child order, as nested
+///   ([`NodeRec::raw`]), hashed in preorder and child order as nested
 ///   `[raw, [children...]]` arrays. Instance children arrive expanded in
 ///   the REST response, variable and style values are baked into the raw
 ///   properties, image fills are referenced by content hash and fonts are
@@ -196,13 +197,24 @@ pub fn render_fingerprint<R: Readable>(
     Fingerprinter::new(nodes, children).fingerprint(node_id, format, scale_milli)
 }
 
-/// [`render_fingerprint`] with the per-node part (everything but format
-/// and scale) memoized, so one scan computes each subtree at most once.
+type FingerprintDigest = [u8; SHA256_OUTPUT_LEN];
+type ComponentFingerprint = (Option<FingerprintDigest>, BTreeSet<String>);
+
+fn finish_sha256(context: Context) -> FingerprintDigest {
+    context
+        .finish()
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 digest length")
+}
+
+/// [`render_fingerprint`] with the per-node digest memoized across format
+/// and scale. Nested subjects each retain just one digest.
 struct Fingerprinter<'r, 'a, R: Readable> {
     nodes: &'r TableReader<'a, R, String, NodeRec>,
     children: &'r MultimapReader<'a, R, String, (u32, String)>,
-    base: BTreeMap<String, Option<String>>,
-    components: BTreeMap<String, Option<(String, BTreeSet<String>)>>,
+    base: BTreeMap<String, Option<FingerprintDigest>>,
+    components: BTreeMap<String, Option<ComponentFingerprint>>,
     /// Earliest mask/unreadable sibling per parent, computed once per
     /// sibling list rather than parsing every prefix for every subject.
     sibling_limits: BTreeMap<String, SiblingMasks>,
@@ -235,43 +247,50 @@ impl<'r, 'a, R: Readable> Fingerprinter<'r, 'a, R> {
             self.base.insert(node_id.to_string(), base);
         }
         let base = self.base.get(node_id)?.as_ref()?;
-        let input = format!(
-            "figmog-render-fingerprint\0{RENDER_FINGERPRINT_SCHEME}\0{format}\0{scale_milli}\0{base}"
-        );
-        Some(sha256_hex(input.as_bytes()))
+        let mut input = format!(
+            "figmog-render-fingerprint\0{RENDER_FINGERPRINT_SCHEME}\0{format}\0{scale_milli}\0"
+        )
+        .into_bytes();
+        input.extend_from_slice(base);
+        Some(sha256_hex(&input))
     }
 
-    fn compute_base(&mut self, node_id: &str) -> Option<String> {
+    fn compute_base(&mut self, node_id: &str) -> Option<FingerprintDigest> {
         let node = self.nodes.get(&node_id.to_string())?;
         if self.masked_by_sibling(&node)? {
             return None;
         }
         let context = self.inherited_modes(&node)?;
-        let (subtree, mut pending) = subtree_canonical(self.nodes, self.children, node_id)?;
+        let (subtree, mut pending) = subtree_digest(self.nodes, self.children, node_id)?;
 
         // Transitive local main components, each hashed once.
-        let mut deps: BTreeMap<String, String> = BTreeMap::new();
+        let mut deps = BTreeMap::new();
         while let Some(component_id) = pending.pop_first() {
             if deps.contains_key(&component_id) {
                 continue;
             }
             if !self.components.contains_key(&component_id) {
                 let computed = if self.nodes.contains(&component_id) {
-                    subtree_canonical(self.nodes, self.children, &component_id)
-                        .map(|(canon, more)| (sha256_hex(canon.as_bytes()), more))
+                    subtree_digest(self.nodes, self.children, &component_id)
+                        .map(|(digest, more)| (Some(digest), more))
                 } else {
                     // A remote (library) main component: only the REST
                     // expansion inside the instance can speak for it.
-                    Some(("remote".to_string(), BTreeSet::new()))
+                    Some((None, BTreeSet::new()))
                 };
                 self.components.insert(component_id.clone(), computed);
             }
             let (hash, more) = self.components.get(&component_id)?.as_ref()?;
-            deps.insert(component_id.clone(), hash.clone());
+            deps.insert(component_id, *hash);
             pending.extend(more.iter().filter(|c| !deps.contains_key(*c)).cloned());
         }
-        let deps = serde_json::to_string(&deps).ok()?;
-        Some(format!("{context}\0{deps}\0{subtree}"))
+        let mut base = Context::new(&SHA256);
+        base.update(context.as_bytes());
+        base.update(b"\0");
+        base.update(&serde_json::to_vec(&deps).ok()?);
+        base.update(b"\0");
+        base.update(&subtree);
+        Some(finish_sha256(base))
     }
 
     /// Every ancestor's `explicitVariableModes`, root first, as canonical
@@ -345,39 +364,40 @@ impl<'r, 'a, R: Readable> Fingerprinter<'r, 'a, R> {
     }
 }
 
-/// `root`'s subtree as nested `[raw, [children...]]` JSON arrays, built
-/// iteratively (no recursion depth limit) in child order, plus the main
-/// component ids of every INSTANCE in it. `None` if a node is missing or
-/// the children edges revisit a node.
-fn subtree_canonical<R: Readable>(
+/// Hash `root`'s subtree as nested `[raw, [children...]]` JSON arrays in
+/// child order and collect its instance component ids. Stream directly
+/// into the digest with an iterative walk. Return `None` if a node is
+/// missing or the children edges revisit a node.
+fn subtree_digest<R: Readable>(
     nodes: &TableReader<'_, R, String, NodeRec>,
     children: &MultimapReader<'_, R, String, (u32, String)>,
     root: &str,
-) -> Option<(String, BTreeSet<String>)> {
+) -> Option<(FingerprintDigest, BTreeSet<String>)> {
     enum Step {
         Open(String),
         Close,
     }
-    let mut out = String::new();
+    let mut hash = Context::new(&SHA256);
+    let mut separator: &[u8] = b"";
     let mut components = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let mut stack = vec![Step::Open(root.to_string())];
     while let Some(step) = stack.pop() {
         match step {
-            Step::Close => out.push_str("]]"),
+            Step::Close => {
+                hash.update(b"]]");
+                separator = b",";
+            }
             Step::Open(id) => {
                 if !seen.insert(id.clone()) {
                     return None;
                 }
                 let node = nodes.get(&id)?;
-                // A node right after its parent's `[` opens the list;
-                // every later sibling follows a `]]`.
-                if !(out.is_empty() || out.ends_with('[')) {
-                    out.push(',');
-                }
-                out.push('[');
-                out.push_str(&node.raw);
-                out.push_str(",[");
+                hash.update(separator);
+                hash.update(b"[");
+                hash.update(node.raw.as_bytes());
+                hash.update(b",[");
+                separator = b"";
                 if let Some(component_id) = node.component_id {
                     components.insert(component_id);
                 }
@@ -390,7 +410,7 @@ fn subtree_canonical<R: Readable>(
             }
         }
     }
-    Some((out, components))
+    Some((finish_sha256(hash), components))
 }
 
 /// The digest a fingerprinted render's bytes are stored and validated
@@ -687,6 +707,8 @@ pub struct Scanned {
     orphans: BTreeSet<String>,
     #[cfg(test)]
     fingerprint_work: (usize, usize),
+    #[cfg(test)]
+    fingerprint_memo_bytes: usize,
 }
 
 /// Whether a row fetched by its key hash actually belongs to the
@@ -909,6 +931,13 @@ pub fn scan_split<R: Readable>(
                 .map(|siblings| siblings.cursor)
                 .sum(),
         ),
+        #[cfg(test)]
+        fingerprint_memo_bytes: fingerprinter
+            .base
+            .values()
+            .flatten()
+            .map(|base| base.len())
+            .sum(),
     }
 }
 
@@ -950,6 +979,8 @@ pub fn resolve<P: Push<Keyed<Id, Rec>>>(
         mut orphans,
         #[cfg(test)]
             fingerprint_work: _,
+        #[cfg(test)]
+            fingerprint_memo_bytes: _,
     } = scanned;
     // Fingerprinted renders written by this call (NWS-2958) get insertion
     // sequence numbers after every stored row's.
@@ -3205,6 +3236,76 @@ mod tests {
                 assert!(fills_only.render_index.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn a_render_miss_memoizes_only_one_digest_per_indexed_ancestor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::open_store!(dir.path().join("db"));
+        let frames: Vec<String> = (0..24).map(|n| format!("1:{n}")).collect();
+        let mut child =
+            json!({"id": "2:0", "type": "RECTANGLE", "syntheticPayload": "x".repeat(16_384)});
+        for id in frames.iter().rev() {
+            child = json!({"id": id, "type": "FRAME", "children": [child]});
+        }
+        let file = json!({
+            "name": "Synthetic", "version": "v1", "lastModified": "synthetic",
+            "document": {"id": "0:0", "type": "DOCUMENT", "children": [
+                {"id": "0:1", "type": "CANVAS", "children": [child]}
+            ]}
+        });
+        let flattened = crate::flatten::flatten_file(&file).unwrap();
+        crate::store::sync(&mut st, &Default::default(), &flattened, 0);
+        let script = Script::new();
+        answer(&script, &frames, "a");
+        let seeded =
+            scan_and_resolve!(st, Some(&script), &url_bytes, &frames, "png", None, reuse());
+        assert!(seeded.iter().all(|item| item.error.is_none()));
+
+        // A single uncached render makes scan check all indexed ancestors.
+        let miss = st.rtx(|readers| {
+            crate::with_scan_readers!(readers, |r| {
+                scan_split(&r, &ids(&["2:0"]), &[], "png", 1000, reuse())
+            })
+        });
+        assert_eq!(miss.render_index.len(), frames.len());
+        assert_eq!(miss.fingerprint_work.0, frames.len() + 1);
+        assert!(miss.orphans.is_empty());
+        assert_eq!(
+            miss.fingerprint_memo_bytes,
+            (frames.len() + 1) * SHA256_OUTPUT_LEN
+        );
+    }
+
+    #[test]
+    fn previous_fingerprint_scheme_is_refetched_and_evicted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::open_store!(dir.path().join("db"));
+        mirror!(st, &Design::default());
+        let script = Script::new();
+        let frame = ids(&["2:1"]);
+        answer(&script, &frame, "a");
+        scan_and_resolve!(st, Some(&script), &url_bytes, &frame, "png", None, reuse());
+        let mut old = index_rows!(st).pop().unwrap();
+        let current_key = Id::RenderIndex(old.fingerprint);
+        old.fingerprint = "previous-fingerprint".to_string();
+        old.scheme = 1;
+        st.wtx(|tx| {
+            tx.remove(&current_key);
+            tx.upsert(
+                &Id::RenderIndex(old.fingerprint.clone()),
+                &Rec::RenderIndex(old.clone()),
+            );
+        });
+
+        answer(&script, &frame, "b");
+        let fresh = scan_and_resolve!(st, Some(&script), &url_bytes, &frame, "png", None, reuse());
+        assert!(!fresh[0].cached);
+        assert_eq!(fresh[0].bytes[0], b'b');
+        let records = index_rows!(st);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].scheme, RENDER_FINGERPRINT_SCHEME);
+        assert_eq!(blob_keys!(st), [records[0].sha256.clone()]);
     }
 
     /// Blobs are validated by digest on read: bytes that no longer hash

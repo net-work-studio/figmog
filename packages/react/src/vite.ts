@@ -1,13 +1,14 @@
 // The figmog Vite plugin (NWS-2957). Development server only (`apply:
 // "serve"`): a production build never runs it, so built output contains
 // nothing from figmog — no attributes, no bridge, no token.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import type { TLSSocket } from "node:tls";
 import type { Logger, Plugin, ResolvedConfig } from "vite";
 import {
-  BRIDGE_GLOBAL, BRIDGE_PATH, handleBridgeRequest, isBridgeUrl, protectHtmlResponse, removeCorsHeaders, requestAuthority,
+  BRIDGE_GLOBAL, BRIDGE_PATH, handleBridgeRequest, isBridgeUrl, protectHtmlResponse, requestAuthority,
 } from "./bridge.js";
 import { figmogBinary, message, readMapTargets, readSettings, type ProjectSettings } from "./figmog.js";
 import { markModule, type MarkSpec } from "./mark.js";
@@ -91,6 +92,9 @@ export function figmog(options: FigmogPluginOptions = {}): Plugin {
   // only the relay created for its own resolved configuration.
   const relays = new WeakMap<ResolvedConfig, FigmogRelay>();
   const warned = new Set<string>();
+  // Vite's HTML transform receives no request. Carry the origin decision
+  // through its async middleware so a foreign request never gets a token.
+  const crossOriginRequest = new AsyncLocalStorage<boolean>();
 
   return {
     name: "figmog",
@@ -134,19 +138,12 @@ export function figmog(options: FigmogPluginOptions = {}): Plugin {
       };
       server.middlewares.use((request, response, next) => {
         if (!isBridgeUrl(request.url)) {
-          // HTML carries a session credential. Refuse other origins before
-          // Vite renders it, removing any CORS permission already added.
           const scheme = (request.socket as TLSSocket).encrypted === true ? "https" : "http";
           const origin = request.headers.origin;
           const authority = requestAuthority(request.headers);
-          if (origin !== undefined && (authority === undefined || origin !== `${scheme}://${authority}`)) {
-            removeCorsHeaders(response);
-            response.writeHead(403, { "cache-control": "no-store", "content-type": "text/plain; charset=utf-8" });
-            response.end("the figmog dev server only answers its own origin");
-            return;
-          }
-          protectHtmlResponse(response);
-          next();
+          const crossOrigin = origin !== undefined && (authority === undefined || origin !== `${scheme}://${authority}`);
+          protectHtmlResponse(response, crossOrigin);
+          crossOriginRequest.run(crossOrigin, next);
           return;
         }
         void handleBridgeRequest(request, response, config);
@@ -158,7 +155,7 @@ export function figmog(options: FigmogPluginOptions = {}): Plugin {
     },
 
     transformIndexHtml() {
-      if (token === null) return undefined;
+      if (token === null || crossOriginRequest.getStore() === true) return undefined;
       const info = JSON.stringify({ token, url: BRIDGE_PATH }).replace(/</g, "\\u003c");
       return [
         {
