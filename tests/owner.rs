@@ -1587,13 +1587,14 @@ fn assets_export_routes_through_the_owner_and_the_relay_passes_the_manifest() {
     let repo = repo();
     std::fs::write(
         repo.path().join("figmog.toml"),
-        format!("[files]\ndefault = \"{KEY}\"\n"),
+        format!("[files]\ndefault = \"{OTHER}\"\n"),
     )
     .unwrap();
     let mut fixture = common::fixture_v1();
     fixture["document"]["children"][0]["children"][0]["fills"] =
         json!([{"type": "IMAGE", "imageRef": "feed01", "scaleMode": "FILL"}]);
     seed(repo.path(), KEY, &fixture);
+    seed(repo.path(), OTHER, &fixture);
     let png = b"\x89PNG\r\n\x1a\nsynthetic".to_vec();
     {
         let db = mirror_root(repo.path()).join(KEY).join("db");
@@ -1645,7 +1646,14 @@ fn assets_export_routes_through_the_owner_and_the_relay_passes_the_manifest() {
     assert!(discovery(repo.path()).is_some(), "the owner is running");
 
     let out = common::command()
-        .args(["assets", "export", "--icons", "2:1", "--images", "1:1"])
+        .args([
+            "assets",
+            "export",
+            "--icons",
+            &format!("https://www.figma.com/design/{KEY}/x?node-id=2-1"),
+            "--images",
+            "1:1",
+        ])
         .current_dir(repo.path())
         .output()
         .unwrap();
@@ -1665,7 +1673,9 @@ fn assets_export_routes_through_the_owner_and_the_relay_passes_the_manifest() {
     assert_eq!(std::fs::read(repo.path().join(path)).unwrap(), png);
 
     // 1:3 is an instance of 2:2 (key22): the relay passes the manifest.
-    let spec = relay.call("figmog_spec", json!({"id": "1:1"})).unwrap();
+    let spec = relay
+        .call("figmog_spec", json!({"id": "1:1", "file": KEY}))
+        .unwrap();
     let button = spec["node"]["children"]
         .as_array()
         .unwrap()
@@ -1677,13 +1687,32 @@ fn assets_export_routes_through_the_owner_and_the_relay_passes_the_manifest() {
         "{button}"
     );
     assert_eq!(spec["node"]["content"]["assets"][0]["path"], path);
-    // The exported variant itself matches by node id: the relay resolved
-    // this call's file to the manifest's.
-    let spec = relay.call("figmog_spec", json!({"id": "2:2"})).unwrap();
+    // The exported variant itself matches by node id in the resolved mirror.
+    let variant = format!("https://www.figma.com/design/{KEY}/x?node-id=2-2");
+    let spec = relay.call("figmog_spec", json!({"id": variant})).unwrap();
     assert_eq!(
         spec["node"]["content"]["assets"][0]["kind"], "icon",
         "{spec}"
     );
+    let mut manifest: Value =
+        serde_json::from_slice(&std::fs::read(repo.path().join("figmog.assets.json")).unwrap())
+            .unwrap();
+    let spec = relay
+        .call("figmog_spec", json!({"id": variant, "assets": manifest}))
+        .unwrap();
+    assert_eq!(
+        spec["node"]["content"]["assets"][0]["component"], "IconButtonLargeDefault",
+        "{spec}"
+    );
+
+    manifest["for_file"] = json!(KEY);
+    let spec = relay
+        .call(
+            "figmog_spec",
+            json!({"id": "2:2", "file": OTHER, "assets": manifest}),
+        )
+        .unwrap();
+    assert!(spec["node"]["content"]["assets"].is_null(), "{spec}");
     relay.finish();
 }
 

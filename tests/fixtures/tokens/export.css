@@ -4,7 +4,7 @@
  * theme: collection "Theme": mode "Light" -> :root, mode "Dark" -> [data-theme="dark"]
  */
 
-:root {
+:where(:root) {
   --action-hover: var(--color-action-primary);
   --color-action-primary: var(--color-brand);
   --color-brand: var(--ocean-500);
@@ -30,7 +30,7 @@
   --surface: var(--ink-900);
 }
 
-@theme {
+@theme reference {
   --color-brand: var(--ocean-500);
   --radius-md: 8px;
   --spacing-card: 16px;

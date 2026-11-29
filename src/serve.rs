@@ -2041,6 +2041,7 @@ fn handle_tool_call(
                 cancel,
                 ReadTask::Tool {
                     lease,
+                    file_key: session.key.clone(),
                     name: name.to_string(),
                     args: call_args,
                     explicit_key,
@@ -2364,7 +2365,7 @@ mod tests {
         crate::store::sync(&mut st, &std::collections::BTreeSet::new(), &flattened, 0);
 
         let result = st.rtx(|r| {
-            dispatch::dispatch_read_tool("figmog_status", &json!({}), "connected", &r, None)
+            dispatch::dispatch_read_tool("figmog_status", &json!({}), "connected", &r, None, None)
         });
         let value = result
             .expect("figmog_status is a recognized local tool")
@@ -2374,8 +2375,9 @@ mod tests {
         // A non-figmog_ name is simply not recognized by the local
         // dispatcher — proving the namespace rule routes it away from the
         // local path without needing a live upstream to demonstrate it.
-        let result =
-            st.rtx(|r| dispatch::dispatch_read_tool("get_code", &json!({}), "connected", &r, None));
+        let result = st.rtx(|r| {
+            dispatch::dispatch_read_tool("get_code", &json!({}), "connected", &r, None, None)
+        });
         assert!(result.is_none());
     }
 

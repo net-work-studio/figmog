@@ -405,13 +405,14 @@ impl FilesRead {
 /// Answer one local read tool from a published view.
 pub(crate) fn read_tool(
     view: &SessionView,
+    file_key: Option<&str>,
     name: &str,
     args: &Value,
 ) -> Result<ToolOutput, String> {
     // Only status reads the node count; don't count for anything else.
     let node_count = (name == "figmog_status").then(|| view.node_count());
     view.with_dependent(|_, readers| {
-        dispatch::dispatch_read_tool(name, args, "", readers, node_count)
+        dispatch::dispatch_read_tool(name, args, "", readers, file_key, node_count)
             .ok_or_else(|| format!("unknown tool: {name}"))?
             .map(ToolOutput::Json)
     })
@@ -431,7 +432,7 @@ fn status_value(
     lifecycle: Value,
     view: Option<&SessionView>,
 ) -> Result<Value, String> {
-    let status_json = |view| match read_tool(view, "figmog_status", &json!({}))? {
+    let status_json = |view| match read_tool(view, None, "figmog_status", &json!({}))? {
         ToolOutput::Json(value) => Ok::<_, String>(value),
         ToolOutput::Raw(_) | ToolOutput::Deferred(_) => {
             unreachable!("local read tools return JSON")
@@ -558,7 +559,7 @@ impl FileSession {
 
     pub(crate) fn dispatch(&self, name: &str, args: &Value) -> Result<ToolOutput, String> {
         self.check_readable(name)?;
-        read_tool(&self.view, name, args)
+        read_tool(&self.view, Some(&self.key), name, args)
     }
 
     fn variable_snapshot(&self) -> Value {

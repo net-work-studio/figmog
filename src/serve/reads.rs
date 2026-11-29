@@ -47,6 +47,7 @@ pub(crate) enum ReadTask {
     /// the file-disagreement note on a failed call (spec §2b).
     Tool {
         lease: ReadLease,
+        file_key: String,
         name: String,
         args: OwnedValue,
         explicit_key: Option<String>,
@@ -65,11 +66,12 @@ impl ReadTask {
         match self {
             ReadTask::Tool {
                 lease,
+                file_key,
                 name,
                 args,
                 explicit_key,
                 url_key,
-            } => sessions::read_tool(lease.view(), &name, &args).map_err(|msg| {
+            } => sessions::read_tool(lease.view(), Some(&file_key), &name, &args).map_err(|msg| {
                 super::file_mismatch_note(msg, explicit_key.as_deref(), url_key.as_deref())
             }),
             ReadTask::Status { read, upstream } => {

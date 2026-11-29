@@ -765,8 +765,8 @@ pub(crate) struct AssetIndex {
     pub(crate) icons: Vec<IconRef>,
     pub(crate) images: Vec<ImageRef>,
     pub(crate) sources: Sources,
-    /// The file the spec using this index describes, as the CLI and the
-    /// relay resolved it ([`AssetIndex::for_file`]): an icon is matched
+    /// The file selected by the CLI or MCP owner, applied during spec
+    /// execution ([`AssetIndex::for_file`]): an icon is matched
     /// by node id only when it was exported from this file.
     pub(crate) for_file: Option<String>,
 }

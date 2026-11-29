@@ -2248,18 +2248,28 @@ impl Cx<'_> {
             },
         );
         if style["textTruncation"] == "ENDING" || resize == Some("TRUNCATE") {
-            match style["maxLines"].as_u64().or(n["maxLines"].as_u64()) {
-                Some(lines) if lines > 1 => {
-                    css.lit("display", "-webkit-box");
-                    css.lit("-webkit-box-orient", "vertical");
-                    css.lit("-webkit-line-clamp", lines.to_string());
-                    css.lit("overflow", "hidden");
+            let lines = style["maxLines"]
+                .as_u64()
+                .or(n["maxLines"].as_u64())
+                .unwrap_or(1)
+                .max(1);
+            let hard_break = n["characters"]
+                .as_str()
+                .is_some_and(|text| text.contains(['\n', '\r', '\u{2028}', '\u{2029}']));
+            css.lit("overflow", "hidden");
+            if lines > 1 || hard_break {
+                css.lit("display", "-webkit-box");
+                css.lit("-webkit-box-orient", "vertical");
+                css.lit("-webkit-line-clamp", lines.to_string());
+                if lines == 1 {
+                    css.lit("white-space", "pre-wrap");
+                    // An explicit box height can leave the clamped lines
+                    // visible. Clip their paint without shrinking the box.
+                    css.lit("clip-path", "inset(0 0 max(0px, calc(100% - 1lh)) 0)");
                 }
-                _ => {
-                    css.lit("overflow", "hidden");
-                    css.lit("text-overflow", "ellipsis");
-                    css.lit("white-space", "pre");
-                }
+            } else {
+                css.lit("text-overflow", "ellipsis");
+                css.lit("white-space", "pre");
             }
         }
         let hug_height = matches!(resize, Some("WIDTH_AND_HEIGHT" | "HEIGHT"))
@@ -2643,6 +2653,39 @@ fn sizing(n: &Value, axis: &str, own: Option<&str>, parent: Option<&str>) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_line_truncation_keeps_hard_breaks_in_the_content() {
+        let tree = json!({
+            "id": "1:1", "type": "TEXT", "characters": "First\nSecond",
+            "absoluteBoundingBox": {"x": 0, "y": 0, "width": 80, "height": 32},
+            "layoutSizingHorizontal": "FIXED", "layoutSizingVertical": "FIXED",
+            "style": {"textTruncation": "ENDING", "maxLines": 1, "lineHeightPx": 16}
+        });
+        let vars = json!({"snapshot": {"state": "none"}, "variables": []});
+        let node = &build(
+            subtree(&tree),
+            &vars,
+            &json!({}),
+            &ExportOptions::default(),
+            true,
+            None,
+            None,
+        )["node"];
+        let css = &node["css"];
+        assert_eq!(node["content"]["text"], "First\nSecond");
+        assert_eq!(css["height"], "32px");
+        assert_eq!(css["line-height"], "16px");
+        assert_eq!(css["white-space"], "pre-wrap");
+        assert_eq!(css["-webkit-line-clamp"], "1");
+        assert_eq!(css["clip-path"], "inset(0 0 max(0px, calc(100% - 1lh)) 0)");
+        let hint = node["tailwind"].as_str().unwrap();
+        assert!(hint.contains("line-clamp-1"), "{hint}");
+        assert!(
+            hint.contains("[clip-path:inset(0_0_max(0px,_calc(100%_-_1lh))_0)]"),
+            "{hint}"
+        );
+    }
 
     fn subtree(root: &Value) -> SpecTree<'_> {
         SpecTree {

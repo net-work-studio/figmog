@@ -644,7 +644,7 @@ pub fn export_css(vars: &Value, opts: &ExportOptions) -> Result<Export, String> 
         .map(|(id, t)| (t.name.clone(), id.clone()))
         .collect();
     let mut theme_by_id: BTreeMap<String, String> = BTreeMap::new();
-    let mut theme_plain: BTreeMap<String, String> = BTreeMap::new();
+    let mut theme_reference: BTreeMap<String, String> = BTreeMap::new();
     let mut theme_inline: BTreeMap<String, String> = BTreeMap::new();
     if opts.format == Format::Tailwind {
         let mut theme_names: BTreeMap<String, &str> = BTreeMap::new();
@@ -681,7 +681,10 @@ pub fn export_css(vars: &Value, opts: &ExportOptions) -> Result<Export, String> 
             } else if same_alias {
                 theme_inline.insert(theme_name, ref_of(root));
             } else {
-                theme_plain.insert(theme_name, ref_of(root));
+                // The token declarations below own this custom property.
+                // A normal @theme would also emit a higher-specificity
+                // Tailwind :root rule that could override a mode on html.
+                theme_reference.insert(theme_name, ref_of(root));
             }
         }
     }
@@ -799,14 +802,15 @@ pub fn export_css(vars: &Value, opts: &ExportOptions) -> Result<Export, String> 
         css.push_str(" * theme: none (every collection exports one mode)\n");
     }
     css.push_str(" */\n");
-    block(&mut css, ROOT, &root);
+    // Zero specificity lets any matching mode override defaults on the root.
+    block(&mut css, ":where(:root)", &root);
     for (selector, decls) in &blocks {
         block(&mut css, selector, decls);
     }
     for ((own, other), decls) in &combined {
         block(&mut css, &combined_selector(own, other), decls);
     }
-    block(&mut css, "@theme", &theme_plain);
+    block(&mut css, "@theme reference", &theme_reference);
     block(&mut css, "@theme inline", &theme_inline);
 
     let dark: Vec<&ColModes> = by_name_cols
@@ -2132,7 +2136,8 @@ mod tests {
         )
         .unwrap();
         assert!(
-            out.css.contains(":root {\n  --a: 2px;\n  --b: 1px;\n}"),
+            out.css
+                .contains(":where(:root) {\n  --a: 2px;\n  --b: 1px;\n}"),
             "{}",
             out.css
         );
@@ -2155,6 +2160,35 @@ mod tests {
             let err = export_css(&v, &modes(&pairs)).unwrap_err();
             assert!(err.contains(needle), "{needle}: {err}");
         }
+    }
+
+    #[test]
+    fn zero_specificity_modes_follow_the_root_defaults() {
+        let vars = snap(vec![in_collection(
+            row(
+                "V:1",
+                "color/brand",
+                "COLOR",
+                json!({"Light": {"r": 1, "g": 0, "b": 0}, "Dark": {"r": 0, "g": 0, "b": 1}}),
+                json!([]),
+                None,
+            ),
+            "Theme",
+            "Light",
+        )]);
+        let options = modes(&[("Theme/Dark", r#":where([data-theme="dark"])"#)]);
+        let css = export_css(&vars, &options).unwrap().css;
+        let defaults = css
+            .find(":where(:root) {\n  --color-brand: #ff0000;")
+            .unwrap();
+        let dark = css
+            .find(":where([data-theme=\"dark\"]) {\n  --color-brand: #0000ff;")
+            .unwrap();
+        assert!(defaults < dark, "{css}");
+        assert!(
+            css.contains("@theme reference {\n  --color-brand: #ff0000;"),
+            "{css}"
+        );
     }
 
     #[test]
@@ -2187,7 +2221,7 @@ mod tests {
             ),
         ]);
         let out = export_css(&v, &ExportOptions::default()).unwrap();
-        let expected = "\n:root {\n  --space-card: 24px;\n  --space-section: var(--space-card);\n}\n\
+        let expected = "\n:where(:root) {\n  --space-card: 24px;\n  --space-section: var(--space-card);\n}\n\
              \n[data-density=\"compact\"] {\n  --space-card: 12px;\n  --space-section: var(--space-card);\n}\n\
              \n[data-theme=\"dark\"] {\n  --space-section: 32px;\n}\n\
              \n:is([data-theme=\"dark\"]) :is([data-density=\"compact\"]), :is([data-theme=\"dark\"]):is([data-density=\"compact\"]) {\n  --space-section: 32px;\n}\n";
@@ -2285,7 +2319,8 @@ mod tests {
             ])
         );
         assert!(
-            out.css.contains(":root {\n  --a: 2px;\n  --b: 4px;\n}"),
+            out.css
+                .contains(":where(:root) {\n  --a: 2px;\n  --b: 4px;\n}"),
             "{}",
             out.css
         );
@@ -2891,7 +2926,7 @@ mod tests {
         assert_eq!(
             names(&d.added),
             [
-                (":root".to_string(), "--c".to_string()),
+                (":where(:root)".to_string(), "--c".to_string()),
                 ("@theme inline".to_string(), "--color-c".to_string())
             ]
         );

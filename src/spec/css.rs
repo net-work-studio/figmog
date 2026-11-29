@@ -212,6 +212,7 @@ const RANK: &[&str] = &[
     "align-self",
     "justify-self",
     "overflow",
+    "clip-path",
     "background-color",
     "border-width",
     "border-style",
@@ -301,6 +302,67 @@ fn arbitrary(value: &str) -> String {
     value.replace('_', "\\_").replace(' ', "_")
 }
 
+/// Built-in Tailwind v4 utilities can consume the class name before the
+/// theme lookup or emit extra declarations for the same class.
+fn reserved_theme_utility(prefix: &str, suffix: &str) -> bool {
+    let (keywords, families): (&str, &[&str]) = match prefix {
+        "bg" => (
+            "current inherit transparent auto contain cover fixed local none scroll \
+             top right bottom left center no-repeat repeat conic linear radial",
+            &[
+                "blend-",
+                "clip-",
+                "conic-",
+                "linear-",
+                "origin-",
+                "position-",
+                "radial-",
+                "repeat-",
+                "size-",
+                "top-",
+                "right-",
+                "bottom-",
+                "left-",
+            ],
+        ),
+        "text" => (
+            "current inherit transparent left center right justify start end wrap nowrap balance \
+             pretty clip ellipsis xs sm base lg xl 2xl 3xl 4xl 5xl 6xl 7xl 8xl 9xl shadow",
+            &["shadow-"],
+        ),
+        "border" | "outline" if suffix.bytes().all(|b| b.is_ascii_digit()) => return true,
+        "border" => (
+            "current inherit transparent solid dashed dotted double hidden none collapse separate \
+             t r b l x y s e bs be",
+            &[
+                "t-", "r-", "b-", "l-", "x-", "y-", "s-", "e-", "bs-", "be-", "spacing-",
+            ],
+        ),
+        "outline" => (
+            "current inherit transparent solid dashed dotted double hidden none",
+            &["offset-"],
+        ),
+        "w" | "h" | "min-w" | "max-w" | "min-h" | "max-h" => (
+            "auto full fit min max screen prose none lh px dvh dvw lvh lvw svh svw",
+            &["screen-"],
+        ),
+        "rounded" => (
+            "none full",
+            &[
+                "t-", "r-", "b-", "l-", "s-", "e-", "tl-", "tr-", "br-", "bl-", "ss-", "se-",
+                "ee-", "es-",
+            ],
+        ),
+        p if p.starts_with("rounded-") => ("none full", &[]),
+        "gap" => ("px", &["x-", "y-"]),
+        "top" | "right" | "bottom" | "left" => ("auto full px", &[]),
+        "mt" | "ml" => ("auto px", &[]),
+        _ => ("px", &[]),
+    };
+    keywords.split_ascii_whitespace().any(|word| word == suffix)
+        || families.iter().any(|&family| suffix.starts_with(family))
+}
+
 /// The class for one declaration (`None`: another class covers it).
 fn class(prop: &str, v: &CssVal) -> Option<String> {
     let value = v.value.as_str();
@@ -377,6 +439,7 @@ fn class(prop: &str, v: &CssVal) -> Option<String> {
     if let (Some(ns), Some(theme)) = (namespace, v.theme.as_deref())
         && theme.len() > ns.len()
         && let Some(suffix) = theme.strip_prefix(ns)
+        && !reserved_theme_utility(prefix, suffix)
     {
         return Some(format!("{prefix}-{suffix}"));
     }
@@ -470,6 +533,28 @@ mod tests {
             css.tailwind(),
             "flex flex-col gap-4 p-[24px] bg-surface rounded-md shadow-[0px_4px_8px_0px_#00000040] text-[#1a1a1f] [font-weight:var(--font-weight-bold)]"
         );
+    }
+
+    #[test]
+    fn reserved_utilities_keep_the_token_reference() {
+        for (property, theme, token) in [
+            ("background-color", "--color-current", "--color-current"),
+            ("color", "--color-inherit", "--inherit"),
+            ("outline-color", "--color-transparent", "--transparent"),
+            ("background-color", "--color-cover", "--cover"),
+            ("width", "--spacing-auto", "--size-auto"),
+            ("max-width", "--spacing-prose", "--spacing-prose"),
+            ("border-radius", "--radius-none", "--radius-none"),
+        ] {
+            let value = CssVal {
+                value: format!("var({token})"),
+                theme: Some(theme.into()),
+            };
+            assert_eq!(
+                class(property, &value).unwrap(),
+                format!("[{property}:var({token})]")
+            );
+        }
     }
 
     #[test]

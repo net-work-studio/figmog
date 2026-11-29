@@ -74,7 +74,7 @@ fn detached_read_keeps_fjall_store_locked_after_session_closes() {
     h.manager.sessions.clear();
     let result = crate::cli::open_store_checked(&path, |path| crate::open_store!(path));
     assert!(matches!(result, Err(error) if error.contains("locked")));
-    assert!(sessions::read_tool(lease.view(), "figmog_node", &json!({"id":"0:0"})).is_ok());
+    assert!(sessions::read_tool(lease.view(), None, "figmog_node", &json!({"id":"0:0"})).is_ok());
     drop(lease);
     assert!(crate::cli::open_store_checked(&path, |path| crate::open_store!(path)).is_ok());
 }

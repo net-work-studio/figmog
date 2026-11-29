@@ -1428,13 +1428,15 @@ under the root mode).
    <selector>, …` line per collection with more than one mode (sorted by
    collection, then mode), or ` * theme: none (every collection exports one
    mode)`;
-2. `:root { … }` — every exported variable's root-mode value;
+2. `:where(:root) { … }` — every exported variable's root-mode value, at
+   zero specificity so even a `:where(…)` mode selector can override it
+   on the document element;
 3. one block per other selector (sorted), with each variable of a
    collection mapped there in that mode;
 4. combined blocks `<own> <other>, <own><other>` (sorted; `<own>:is(<other>)`
    when `<other>` starts with a type selector) — see below;
-5. format `tailwind` only: `@theme { … }` and `@theme inline { … }` — the
-   Tailwind v4 theme (below). Empty blocks are omitted.
+5. format `tailwind` only: `@theme reference { … }` and `@theme inline { … }`
+   — the Tailwind v4 theme (below). Empty blocks are omitted.
 
 **Subtrees.** A custom property's `var()` resolves where the property is
 declared, so a variable declared only in `:root` that aliases one a mode
@@ -1501,8 +1503,9 @@ prefixed (`--surface` → `--color-surface`). Entries:
 - theme name = token name and the value is the same alias in every
   emitted mode ⇒ `@theme inline { --color-action-primary:
   var(--color-brand) }` (the utility uses the alias target directly);
-- otherwise ⇒ `@theme { --color-brand: <root value> }`: the utility reads
-  `var(--color-brand)`, which the unlayered mode blocks override.
+- otherwise ⇒ `@theme reference { --color-brand: <root value> }`. The
+  utility reads the token with its root value as a fallback. The emitted
+  selectors alone declare the custom property.
 
 A theme name that collides with another theme name or another token's
 name is an error naming both variables (format `tailwind` only).
@@ -1526,8 +1529,8 @@ line to stderr. Report entries are `{variable_id, name, reason}`, sorted.
 
 **Diff.** `tokens diff` compares the committed file (`--file`, else
 `[stack] tokens`) with a fresh rendering, as flat CSS: declarations are
-matched by block (selector, whitespace-collapsed, or `@theme`/`@theme
-inline`) and property name. It prints `{status, file, snapshot,
+matched by block (whitespace-collapsed selector or `@theme` at-rule)
+and property name. It prints `{status, file, snapshot,
 header_changed, added, removed, changed}` and exits 0: `status` is
 `up_to_date` (byte-identical), `out_of_date` or `missing` (no file: every
 declaration is `added`); `added`/`removed` entries are `{name, block,
@@ -2353,7 +2356,7 @@ figmog.toml's `[tokens]`/`[tokens.modes]`). The Tailwind class hint
 override it. The Figma → code component map (§18) is the optional `map`
 argument: the content of `figmog.map.json`, validated exactly like the
 file. The asset manifest (§19) is the optional `assets` argument: the
-manifest's content (or its normalized `{version, icons: [{node_id, key,
+manifest's content (or its normalized `{version, icons: [{file, node_id, key,
 component, path, svg}], images: [{image_ref, path, url}]}` form),
 validated strictly (node ids, imageRefs, component names, project-relative
 paths, root-relative URLs). `figmog spec` in a project and the stdio relay
@@ -2364,6 +2367,8 @@ none; when it is invalid, the call fails naming the file and JSON path);
 with `--db`, `figmog call`, or an MCP client of an in-process serve, an
 omitted `tokens` is the default mapping, an omitted `tailwind` is off and
 an omitted `map` or `assets` is none.
+For any supplied manifest, an icon's node ID is matched within the file
+the call resolved to. Component keys can match across files.
 
 **Output.** One JSON object, every key sorted (`serde_json` without
 `preserve_order`); byte-identical across runs for the same mirror:
@@ -2586,7 +2591,7 @@ Per node, from the parent's layout and its own:
 | opacity | `opacity` |
 | typography | `font-family` (quoted), `font-size`, `font-weight`, `line-height` (`normal` for auto), `letter-spacing`, `font-style: italic`, `text-align`, `text-transform` / `font-variant-caps`, `text-decoration-line` |
 | text | `white-space: pre-wrap` (Figma keeps newlines and runs of spaces); `textAutoResize: WIDTH_AND_HEIGHT` → `pre`; `HEIGHT` and `NONE` follow from the sizing |
-| `textTruncation: ENDING` | one line: `overflow: hidden; text-overflow: ellipsis; white-space: pre`; `maxLines` > 1: `-webkit-line-clamp` |
+| `textTruncation: ENDING` | One line without a hard break uses `overflow: hidden; text-overflow: ellipsis; white-space: pre`. One line with a hard break uses `-webkit-line-clamp: 1` and clips paint below the first line while preserving the box height. A larger `maxLines` uses `-webkit-line-clamp`. |
 | padding or border | `box-sizing: border-box` (Figma sizes include both) |
 
 Lengths are `px` with at most three decimals; a bound value with a CSS
@@ -2610,8 +2615,10 @@ property group (position, layout, size, paint, text): keyword utilities
 `flex-1`, `absolute`, `overflow-hidden`, `line-clamp-2`, …); a value bound
 to a token with a Tailwind theme name in the right namespace becomes that
 theme utility (`--color-surface` → `bg-surface`, `--spacing-4` →
-`gap-4`, `p-4`, `--radius-md` → `rounded-md`); any other bound value the
-arbitrary property `[font-size:var(--font-size-title)]`; an unbound value
+`gap-4`, `p-4`, `--radius-md` → `rounded-md`). A reserved utility name
+uses an arbitrary property (`--color-current` →
+`[background-color:var(--color-current)]`), as does any other bound value
+without a matching theme utility. An unbound value uses
 an arbitrary value (`gap-[8px]`, `bg-[#1a1a1f]`) — never a theme utility.
 Arbitrary values preserve CSS string delimiters and escapes. Literal
 underscores are escaped before spaces become underscores, so a font such
@@ -2888,6 +2895,10 @@ sanitizer), `src/cli/assets.rs` (reads, fetches and writes).
 [--partial]` exports, into the folders figmog.toml's `[assets]` names
 (§16):
 
+Figma node URLs in `--icons` and `--images` select the source mirror.
+All URLs must name the same file. Bare IDs use that mirror, or the
+project default when no URL selects a file.
+
 - **Icons.** Each `--icons` root yields icons: a component set → each
   visible variant; a page, section, frame or group holding components →
   each visible component set's variants and standalone component at any
@@ -2963,10 +2974,11 @@ by \`figmog assets export\`…`, `<!-- … -->` for SVG, a leading
 content-hash name says — or with `--force`. One refusal and nothing is
 written. A file whose bytes are already right is not rewritten, so
 re-exporting an unchanged file changes no files (not even mtimes).
-The stale inventory includes barrels inferred from previous icon paths
-and languages. Abandoned barrels are reported, including an images-only
-export's old barrel; stale files are never deleted automatically. On a
-case-sensitive filesystem, an old case-only spelling is reported too.
+The manifest is published after the assets it references have been written.
+The stale inventory compares normalized destinations and includes barrels
+inferred from previous icon paths and languages. It reports abandoned
+barrels, including an images-only export's old barrel, and old case-only
+spellings on case-sensitive filesystems. Cleanup is manual.
 
 **SVG sanitizing** (`src/svg.rs`, no XML dependency): a strict,
 non-validating reader — elements, quoted attributes, text, CDATA,

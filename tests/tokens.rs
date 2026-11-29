@@ -475,12 +475,15 @@ fn project_export_check_and_diff() {
         rows("added"),
         [
             "@theme inline --color-ink-100 \"VariableID:1:9\"",
-            ":root --ink-100 \"VariableID:1:9\""
+            ":where(:root) --ink-100 \"VariableID:1:9\""
         ]
     );
     assert_eq!(
         rows("removed"),
-        [":root --radius-md null", "@theme --radius-md null"]
+        [
+            ":where(:root) --radius-md null",
+            "@theme reference --radius-md null"
+        ]
     );
     let changed: Vec<(String, String, String)> = d["changed"]
         .as_array()
@@ -809,7 +812,7 @@ fn duplicate_and_unnamed_modes_keep_their_ids_and_default_values() {
     );
     let css = String::from_utf8(export_stdout(&db)).unwrap();
     let root = css
-        .split(":root {\n")
+        .split(":where(:root) {\n")
         .nth(1)
         .unwrap()
         .split('}')

@@ -6,7 +6,7 @@
  * theme: collection "Theme": mode "Light" -> :root, mode "Dark" -> [data-theme="dark"]
  */
 
-:root {
+:where(:root) {
   --brand-primary: var(--ocean-500);
   --brand-soft: var(--ocean-300);
   --button-hover: var(--color-button-bg);
@@ -58,7 +58,7 @@
   --space-section: 32px;
 }
 
-@theme {
+@theme reference {
   --color-action: var(--brand-primary);
 }
 
