@@ -385,6 +385,43 @@ describe("bridge", () => {
     }
   });
 
+  test("keeps the injected bridge token tied to the serving Vite instance", async (t) => {
+    const inline = config({ attributes: false }, {
+      optimizeDeps: { noDiscovery: true },
+      server: { host: "127.0.0.1", port: 0, strictPort: true, ws: false },
+    });
+    const start = async (): Promise<number> => {
+      const dev = await createServer(inline);
+      t.after(() => dev.close());
+      await dev.listen();
+      const address = dev.httpServer?.address() as AddressInfo;
+      return address.port;
+    };
+    const request = (devPort: number, credential: string): Promise<Reply> => send(devPort, {
+      body: JSON.stringify({ tool: "figmog_status" }),
+      headers: page({
+        host: `localhost:${devPort}`,
+        origin: `http://localhost:${devPort}`,
+        "x-figmog-token": credential,
+      }),
+    });
+
+    const firstPort = await start();
+    const firstToken = await bridgeToken(firstPort);
+    assert.equal((await request(firstPort, firstToken)).status, 200);
+
+    const secondPort = await start();
+    const reloadedToken = await bridgeToken(firstPort);
+    const secondToken = await bridgeToken(secondPort);
+    const firstReply = await request(firstPort, reloadedToken);
+    assert.equal(firstReply.status, 200, firstReply.body);
+    assert.equal(reloadedToken, firstToken);
+    assert.notEqual(secondToken, firstToken);
+    assert.equal((await request(secondPort, secondToken)).status, 200);
+    assert.equal((await request(firstPort, secondToken)).status, 401);
+    assert.equal((await request(secondPort, firstToken)).status, 401);
+  });
+
   test("refuses requests without the session token", async () => {
     for (const headers of [{ "x-figmog-token": "" }, { "x-figmog-token": `${token.slice(1)}x` }, { "x-figmog-token": "short" }]) {
       const reply = await call("figmog_status", {}, headers);

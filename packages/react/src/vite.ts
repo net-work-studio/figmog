@@ -8,7 +8,7 @@ import { resolve } from "node:path";
 import type { TLSSocket } from "node:tls";
 import type { Logger, Plugin, ResolvedConfig } from "vite";
 import {
-  BRIDGE_GLOBAL, BRIDGE_PATH, handleBridgeRequest, isBridgeUrl, protectHtmlResponse, requestAuthority,
+  BRIDGE_GLOBAL, BRIDGE_PATH, handleBridgeRequest, isBridgeUrl, protectHtmlResponse, requestAuthority, type BridgeConfig,
 } from "./bridge.js";
 import { figmogBinary, message, readMapTargets, readSettings, type ProjectSettings } from "./figmog.js";
 import { markModule, type MarkSpec } from "./mark.js";
@@ -84,13 +84,10 @@ async function markPlan(
 export function figmog(options: FigmogPluginOptions = {}): Plugin {
   const bin = figmogBinary(options.figmog);
   let logger: Logger | null = null;
-  let settings: ProjectSettings | null = null;
   let plan = new Map<string, MarkSpec[]>();
-  let token: string | null = null;
-  let relay: FigmogRelay | null = null;
-  // Inline plugin objects survive server.restart(). Each container closes
-  // only the relay created for its own resolved configuration.
-  const relays = new WeakMap<ResolvedConfig, FigmogRelay>();
+  // Inline plugins can be shared by servers and survive server.restart().
+  // Each resolved configuration owns the token, allowlist, and relay it serves.
+  const bridges = new WeakMap<ResolvedConfig, BridgeConfig & { relay: FigmogRelay }>();
   const warned = new Set<string>();
   // Vite's HTML transform receives no request. Carry the origin decision
   // through its async middleware so a foreign request never gets a token.
@@ -103,11 +100,9 @@ export function figmog(options: FigmogPluginOptions = {}): Plugin {
 
     async configResolved(config: ResolvedConfig) {
       logger = config.logger;
-      settings = null;
       plan = new Map();
-      token = null;
-      relay = null;
       warned.clear();
+      let settings: ProjectSettings;
       try {
         settings = await readSettings(bin, config.root);
       } catch (error) {
@@ -122,20 +117,20 @@ export function figmog(options: FigmogPluginOptions = {}): Plugin {
         }
       }
       if (options.bridge ?? true) {
-        token = randomBytes(32).toString("base64url");
-        relay = new FigmogRelay({ bin, cwd: settings.projectRoot, args: options.serveArgs ?? [] });
-        relays.set(config, relay);
+        const relay = new FigmogRelay({ bin, cwd: settings.projectRoot, args: options.serveArgs ?? [] });
+        bridges.set(config, {
+          token: randomBytes(32).toString("base64url"),
+          files: [...new Set(Object.values(settings.files))].sort(),
+          ...(settings.files["default"] === undefined ? {} : { defaultFile: settings.files["default"] }),
+          call: relay.call.bind(relay),
+          relay,
+        });
       }
     },
 
     configureServer(server) {
-      if (settings === null || token === null || relay === null) return;
-      const config = {
-        token,
-        files: [...new Set(Object.values(settings.files))].sort(),
-        ...(settings.files["default"] === undefined ? {} : { defaultFile: settings.files["default"] }),
-        call: relay.call.bind(relay),
-      };
+      const bridge = bridges.get(server.config);
+      if (bridge === undefined) return;
       server.middlewares.use((request, response, next) => {
         if (!isBridgeUrl(request.url)) {
           const scheme = (request.socket as TLSSocket).encrypted === true ? "https" : "http";
@@ -146,17 +141,17 @@ export function figmog(options: FigmogPluginOptions = {}): Plugin {
           crossOriginRequest.run(crossOrigin, next);
           return;
         }
-        void handleBridgeRequest(request, response, config);
+        void handleBridgeRequest(request, response, bridge);
       });
-      const stop = relay;
       server.httpServer?.once("close", () => {
-        void stop.close();
+        void bridge.relay.close();
       });
     },
 
-    transformIndexHtml() {
-      if (token === null || crossOriginRequest.getStore() === true) return undefined;
-      const info = JSON.stringify({ token, url: BRIDGE_PATH }).replace(/</g, "\\u003c");
+    transformIndexHtml(_html, { server }) {
+      const bridge = server === undefined ? undefined : bridges.get(server.config);
+      if (bridge === undefined || crossOriginRequest.getStore() === true) return undefined;
+      const info = JSON.stringify({ token: bridge.token, url: BRIDGE_PATH }).replace(/</g, "\\u003c");
       return [
         {
           tag: "script",
@@ -184,9 +179,9 @@ export function figmog(options: FigmogPluginOptions = {}): Plugin {
 
     async closeBundle() {
       const config = this.environment.getTopLevelConfig();
-      const owned = relays.get(config);
-      relays.delete(config);
-      await owned?.close();
+      const bridge = bridges.get(config);
+      bridges.delete(config);
+      await bridge?.relay.close();
     },
   };
 }
