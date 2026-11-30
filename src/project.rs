@@ -160,7 +160,6 @@ pub(crate) fn parse_config(text: &str, name: &str) -> Result<ProjectConfig, Stri
         if line.starts_with('[') {
             at_root = false;
             let (names, array) = parse_header(line).map_err(err)?;
-            let header = names.join(".");
             if names.first().is_some_and(|name| name == "files") && (array || names.len() != 1) {
                 return Err(err(
                     "use a [files] table; arrays and nested files tables are unsupported".into(),
@@ -168,10 +167,11 @@ pub(crate) fn parse_config(text: &str, name: &str) -> Result<ProjectConfig, Stri
             }
             table = if array {
                 Table::Skipped
-            } else {
-                match header.as_str() {
+            } else if names.len() == 2 && names[0] == TOKENS_TABLE && names[1] == "modes" {
+                Table::Modes
+            } else if let [name] = names.as_slice() {
+                match name.as_str() {
                     "files" => Table::Files,
-                    TOKEN_MODES_TABLE => Table::Modes,
                     TOKENS_TABLE => Table::Settings(TOKENS_TABLE),
                     ASSETS_TABLE => Table::Settings(ASSETS_TABLE),
                     other => match SETTINGS_TABLES.iter().find(|t| **t == other) {
@@ -179,6 +179,8 @@ pub(crate) fn parse_config(text: &str, name: &str) -> Result<ProjectConfig, Stri
                         None => Table::Skipped,
                     },
                 }
+            } else {
+                Table::Skipped
             };
             let known = match table {
                 Table::Files => Some("files"),
@@ -748,6 +750,7 @@ pub(crate) struct TokenSettings {
     /// mapping (light-like/default → `:root`, the dark-like mode →
     /// `[data-theme="dark"]`, others → `[data-<collection>="<mode>"]`).
     pub(crate) modes: BTreeMap<String, String>,
+    mode_overrides: Vec<(String, String)>,
 }
 
 impl TokenSettings {
@@ -756,6 +759,7 @@ impl TokenSettings {
         crate::tokens::ExportOptions {
             format: self.format,
             modes: self.modes.clone(),
+            mode_overrides: self.mode_overrides.clone(),
         }
     }
 }
@@ -831,10 +835,7 @@ impl Settings {
                 "color_scheme": VERIFY_COLOR_SCHEME,
                 "state": VERIFY_STATE,
             },
-            "tokens": {
-                "format": self.tokens.format.as_str(),
-                "modes": self.tokens.modes,
-            },
+            "tokens": self.tokens.export_options().to_json(),
             "assets": {
                 "icons": self.assets.icons,
                 "images": self.assets.images,
@@ -986,6 +987,7 @@ struct RawSettings {
     asset_components: Option<ComponentLang>,
     /// `[tokens.modes]`, as written.
     mode_selectors: BTreeMap<String, String>,
+    mode_overrides: Vec<(String, String)>,
     /// `<table>.<key>` of keys this binary does not know.
     unknown: BTreeSet<String>,
 }
@@ -1126,6 +1128,13 @@ impl RawSettings {
         take(&mut self.icon_prefix, other.icon_prefix);
         take(&mut self.current_color, other.current_color);
         take(&mut self.asset_components, other.asset_components);
+        self.mode_overrides.extend(
+            other
+                .mode_selectors
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        self.mode_overrides.extend(other.mode_overrides);
         self.mode_selectors.extend(other.mode_selectors);
         self.unknown.extend(other.unknown);
     }
@@ -1159,6 +1168,7 @@ impl RawSettings {
             tokens: TokenSettings {
                 format: self.token_format.unwrap_or_default(),
                 modes: self.mode_selectors.clone(),
+                mode_overrides: self.mode_overrides.clone(),
             },
             assets: AssetSettings {
                 icons: self
@@ -2072,6 +2082,7 @@ mod tests {
             TokenSettings {
                 format: crate::tokens::Format::Tailwind,
                 modes: BTreeMap::new(),
+                mode_overrides: Vec::new(),
             }
         );
         let text = "[tokens]\nformat = \"css\"\nflavor = [\"dtcg\"]\n\n\
@@ -2114,7 +2125,28 @@ mod tests {
             serde_json::json!({
                 "format": "css",
                 "modes": {"Brand/Acme": ":root", "Brand/Off": "", "Theme/Dark": ".dark"},
+                "mode_overrides": [["Theme/Dark", ".dark"]],
             })
+        );
+    }
+
+    #[test]
+    fn quoted_dotted_table_names_are_not_nested_settings() {
+        let config = parse_config(
+            r#"["tokens.modes"]
+custom = true
+[files]
+default = "SyntheticConfigKey1"
+["tokens"."modes"]
+"Theme/Dark" = ".dark"
+"#,
+            CONFIG_FILE,
+        )
+        .unwrap();
+        assert_eq!(config.files["default"], "SyntheticConfigKey1");
+        assert_eq!(
+            config.settings().tokens.modes,
+            BTreeMap::from([("Theme/Dark".into(), ".dark".into())])
         );
     }
 

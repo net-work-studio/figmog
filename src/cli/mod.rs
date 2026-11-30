@@ -431,7 +431,19 @@ fn dispatch(cli: Cli) -> Result<(), String> {
         return Err("init and doctor work on the project and do not take --db".into());
     }
     if let Cmd::Init(args) = cli.cmd {
-        return write_json(&init::cmd_init(args, cli.no_socket)?);
+        let report = init::cmd_init(args, cli.no_socket)?;
+        write_json(&report)?;
+        return if report["migration_failed"]
+            .as_array()
+            .is_some_and(|failed| !failed.is_empty())
+        {
+            Err(
+                "some mirrors could not be migrated; see migration_failed in the init report"
+                    .into(),
+            )
+        } else {
+            Ok(())
+        };
     }
     if let Cmd::Doctor { upstream } = &cli.cmd {
         let (report, failed) = doctor::cmd_doctor(upstream);

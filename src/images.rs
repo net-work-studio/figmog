@@ -587,6 +587,14 @@ const NO_FILE_KEY_MSG: &str = "image is not cached for this request and file ver
 /// byte length directly, which happens to equal the raw byte count.
 pub const CONTENT_SIZE_CAP: usize = 1_048_576;
 
+/// Which image sources a request needs from each node.
+#[derive(Clone, Copy)]
+pub(crate) enum Selection {
+    Both,
+    Renders,
+    Fills,
+}
+
 /// Deterministic hex key for one cached image row: FNV-1a 64 (same
 /// constants and separator discipline as `cache::cache_key`'s own doc
 /// comment, extended from two fields to four) over `kind`+NUL+`subject`+
@@ -691,11 +699,16 @@ impl ImageItem {
 /// Produced by [`scan`], consumed by [`resolve`] —
 /// see this module's doc comment for why they're split at all.
 pub struct Scanned {
-    version: String,
+    misses: CacheMisses,
     render_hits: BTreeMap<String, ImageItem>,
-    unverified_renders: BTreeSet<String>,
-    fill_refs: BTreeSet<String>,
     fill_hits: BTreeMap<String, ImageItem>,
+}
+
+pub(crate) struct CacheMisses {
+    version: String,
+    renders: Vec<String>,
+    unverified_renders: BTreeSet<String>,
+    fills: Vec<String>,
     policy: RenderPolicy,
     /// Requested render id -> fingerprint (opted-in requests only; ids
     /// without one fall back to per-version caching).
@@ -774,6 +787,44 @@ pub fn scan_split<R: Readable>(
     scale_milli: u32,
     policy: RenderPolicy,
 ) -> Scanned {
+    let mut render_hits = BTreeMap::new();
+    let mut fill_hits = BTreeMap::new();
+    let misses = scan_with(
+        readers,
+        render_ids,
+        fill_ids,
+        format,
+        scale_milli,
+        policy,
+        &mut |item| {
+            let hits = if item.kind == RENDER {
+                &mut render_hits
+            } else {
+                &mut fill_hits
+            };
+            hits.insert(item.subject.clone(), item);
+            Ok(())
+        },
+    )
+    .expect("collecting cache hits cannot fail");
+    Scanned {
+        misses,
+        render_hits,
+        fill_hits,
+    }
+}
+
+/// Visit hits one at a time, retaining only the metadata needed to fetch
+/// misses. The owner uses this path to stream a batch without holding its bytes.
+pub(crate) fn scan_with<R: Readable>(
+    readers: &ScanReaders<'_, '_, R>,
+    render_ids: &[String],
+    fill_ids: &[String],
+    format: &str,
+    scale_milli: u32,
+    policy: RenderPolicy,
+    emit: &mut dyn FnMut(ImageItem) -> Result<(), String>,
+) -> Result<CacheMisses, String> {
     let ScanReaders {
         nodes,
         children,
@@ -790,7 +841,7 @@ pub fn scan_split<R: Readable>(
     // bytes. Preserve existing rows, but neither read nor maintain them.
     let reuse = policy.reuse && !version.is_empty();
     let mut render_fps: BTreeMap<String, String> = BTreeMap::new();
-    let mut render_hits: BTreeMap<String, ImageItem> = BTreeMap::new();
+    let mut renders = Vec::new();
     let mut unverified_renders = BTreeSet::new();
     for id in render_ids {
         let fingerprint = if reuse {
@@ -802,6 +853,7 @@ pub fn scan_split<R: Readable>(
             render_fps.insert(id.clone(), fp.clone());
         }
         if policy.refresh {
+            renders.push(id.clone());
             continue;
         }
         let fingerprinted = fingerprint
@@ -842,24 +894,23 @@ pub fn scan_split<R: Readable>(
             }
         };
         if let Some(bytes) = bytes {
-            render_hits.insert(
-                id.clone(),
-                ImageItem {
-                    subject: id.clone(),
-                    kind: RENDER,
-                    format: format.to_string(),
-                    bytes,
-                    cached: true,
-                    error: None,
-                },
-            );
+            emit(ImageItem {
+                subject: id.clone(),
+                kind: RENDER,
+                format: format.to_string(),
+                bytes,
+                cached: true,
+                error: None,
+            })?;
+        } else {
+            renders.push(id.clone());
         }
     }
 
     // Cache maintenance is only needed on a possible write. In
     // particular, a single hit (or a fills-only request) never collects
     // or re-fingerprints unrelated render rows.
-    let may_write = render_ids.iter().any(|id| !render_hits.contains_key(id));
+    let may_write = !renders.is_empty();
     let index: BTreeMap<String, RenderIndexRec> =
         if may_write && (reuse || policy.refresh) && !version.is_empty() {
             render_index.iter().collect()
@@ -891,33 +942,31 @@ pub fn scan_split<R: Readable>(
         }
     }
 
-    let mut fill_hits: BTreeMap<String, ImageItem> = BTreeMap::new();
-    for r in &fill_refs {
-        let key = image_key(FILL, r, "", 1000);
+    let mut fills = Vec::new();
+    for r in fill_refs {
+        let key = image_key(FILL, &r, "", 1000);
         if let Some(rec) = images.get(&key)
             && rec.file_version == version
-            && matches_identity(&rec, FILL, r, "", 1000)
+            && matches_identity(&rec, FILL, &r, "", 1000)
         {
-            fill_hits.insert(
-                r.clone(),
-                ImageItem {
-                    subject: r.clone(),
-                    kind: FILL,
-                    format: rec.format.clone(),
-                    bytes: rec.bytes.clone(),
-                    cached: true,
-                    error: None,
-                },
-            );
+            emit(ImageItem {
+                subject: r,
+                kind: FILL,
+                format: rec.format.clone(),
+                bytes: rec.bytes,
+                cached: true,
+                error: None,
+            })?;
+        } else {
+            fills.push(r);
         }
     }
 
-    Scanned {
+    Ok(CacheMisses {
         version,
-        render_hits,
+        renders,
         unverified_renders,
-        fill_refs,
-        fill_hits,
+        fills,
         policy,
         render_fps,
         render_index: index,
@@ -938,7 +987,7 @@ pub fn scan_split<R: Readable>(
             .flatten()
             .map(|base| base.len())
             .sum(),
-    }
+    })
 }
 
 /// Network + cache-write half of image fetching: fetch every render/fill
@@ -952,10 +1001,9 @@ pub fn scan_split<R: Readable>(
 /// allows cache extraction from an explicit store without a known file
 /// identity; misses report that missing identity, even if a token exists.
 ///
-/// With render reuse opted in (the policy `scan` captured), a fetched
-/// render that has a fingerprint is stored as a fingerprinted render
-/// rather than a per-version row, and the render cache's eviction plan
-/// is committed alongside each fingerprinted render.
+/// With render reuse opted in, a fetched render with a fingerprint is
+/// committed alongside the render cache's eviction plan. A refresh
+/// also replaces the per-version row in the same transaction.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve<P: Push<Keyed<Id, Rec>>>(
     st: &mut KeyedStream<Id, Rec, P>,
@@ -968,20 +1016,60 @@ pub fn resolve<P: Push<Keyed<Id, Rec>>>(
     scale: Option<f64>,
 ) -> Vec<ImageItem> {
     let Scanned {
-        version,
+        misses,
         mut render_hits,
-        unverified_renders,
-        fill_refs,
         mut fill_hits,
+    } = scanned;
+    resolve_with(
+        st,
+        misses,
+        api,
+        download,
+        file_key,
+        format,
+        scale,
+        &mut |item| {
+            let hits = if item.kind == RENDER {
+                &mut render_hits
+            } else {
+                &mut fill_hits
+            };
+            hits.insert(item.subject.clone(), item);
+            Ok(())
+        },
+    )
+    .expect("collecting resolved images cannot fail");
+    node_ids
+        .iter()
+        .filter_map(|id| render_hits.remove(id))
+        .chain(fill_hits.into_values())
+        .collect()
+}
+
+/// Fetch and cache the outstanding assets using one Figma request per kind,
+/// delivering each item's result before fetching the next one.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_with<P: Push<Keyed<Id, Rec>>>(
+    st: &mut KeyedStream<Id, Rec, P>,
+    misses: CacheMisses,
+    api: Option<&dyn FigmaApi>,
+    download: &dyn Fn(&str) -> Result<Vec<u8>, ApiError>,
+    file_key: Option<&str>,
+    format: &str,
+    scale: Option<f64>,
+    emit: &mut dyn FnMut(ImageItem) -> Result<(), String>,
+) -> Result<(), String> {
+    let CacheMisses {
+        version,
+        renders: render_misses,
+        unverified_renders,
+        fills: fill_misses,
         policy,
         render_fps,
         render_index,
         mut orphans,
-        #[cfg(test)]
-            fingerprint_work: _,
-        #[cfg(test)]
-            fingerprint_memo_bytes: _,
-    } = scanned;
+        ..
+    } = misses;
     // Fingerprinted renders written by this call (NWS-2958) get insertion
     // sequence numbers after every stored row's.
     let mut next_seq = render_index.values().map(|row| row.seq).max().unwrap_or(0) + 1;
@@ -1008,11 +1096,6 @@ pub fn resolve<P: Push<Keyed<Id, Rec>>>(
     // `scan` — the same value stored as each fetched row's `file_version`.
     let pinned_version = (!version.is_empty()).then_some(version.as_str());
 
-    let render_misses: Vec<String> = node_ids
-        .iter()
-        .filter(|id| !render_hits.contains_key(*id))
-        .cloned()
-        .collect();
     if !render_misses.is_empty() {
         match api {
             None => {
@@ -1030,10 +1113,7 @@ pub fn resolve<P: Push<Keyed<Id, Rec>>>(
                     } else {
                         unavailable_reason.to_string()
                     };
-                    render_hits.insert(
-                        id.clone(),
-                        error_item(RENDER, id, format.to_string(), message),
-                    );
+                    emit(error_item(RENDER, id, format.to_string(), message))?;
                 }
             }
             Some((api, key)) => {
@@ -1116,7 +1196,7 @@ pub fn resolve<P: Push<Keyed<Id, Rec>>>(
                                     }
                                 },
                             };
-                            render_hits.insert(id.clone(), item);
+                            emit(item)?;
                         }
                     }
                     Err(e) => {
@@ -1141,10 +1221,7 @@ pub fn resolve<P: Push<Keyed<Id, Rec>>>(
                             None => e.to_string(),
                         };
                         for id in &render_misses {
-                            render_hits.insert(
-                                id.clone(),
-                                error_item(RENDER, id, format.to_string(), msg.clone()),
-                            );
+                            emit(error_item(RENDER, id, format.to_string(), msg.clone()))?;
                         }
                     }
                 }
@@ -1161,19 +1238,16 @@ pub fn resolve<P: Push<Keyed<Id, Rec>>>(
         }
     }
 
-    let fill_misses: Vec<String> = fill_refs
-        .iter()
-        .filter(|r| !fill_hits.contains_key(*r))
-        .cloned()
-        .collect();
     if !fill_misses.is_empty() {
         match api {
             None => {
                 for r in &fill_misses {
-                    fill_hits.insert(
-                        r.clone(),
-                        error_item(FILL, r, String::new(), unavailable_reason.to_string()),
-                    );
+                    emit(error_item(
+                        FILL,
+                        r,
+                        String::new(),
+                        unavailable_reason.to_string(),
+                    ))?;
                 }
             }
             Some((api, key)) => match api.file_image_fills(key) {
@@ -1214,32 +1288,20 @@ pub fn resolve<P: Push<Keyed<Id, Rec>>>(
                                 Err(e) => error_item(FILL, r, String::new(), e.to_string()),
                             },
                         };
-                        fill_hits.insert(r.clone(), item);
+                        emit(item)?;
                     }
                 }
                 Err(e) => {
                     let msg = e.to_string();
                     for r in &fill_misses {
-                        fill_hits
-                            .insert(r.clone(), error_item(FILL, r, String::new(), msg.clone()));
+                        emit(error_item(FILL, r, String::new(), msg.clone()))?;
                     }
                 }
             },
         }
     }
 
-    let mut out = Vec::with_capacity(node_ids.len() + fill_refs.len());
-    for id in node_ids {
-        if let Some(item) = render_hits.remove(id) {
-            out.push(item);
-        }
-    }
-    for r in &fill_refs {
-        if let Some(item) = fill_hits.remove(r) {
-            out.push(item);
-        }
-    }
-    out
+    Ok(())
 }
 
 fn error_item(kind: &'static str, subject: &str, format: String, error: String) -> ImageItem {
@@ -3198,7 +3260,7 @@ mod tests {
                     scan_split(&r, &frames, &[], "png", 1000, reuse())
                 })
             });
-            assert_eq!(scanned.fingerprint_work, (count, count - 1));
+            assert_eq!(scanned.misses.fingerprint_work, (count, count - 1));
             let script = Script::new();
             answer(&script, &frames, "a");
             resolve(
@@ -3223,17 +3285,17 @@ mod tests {
                         scan_split(&r, &frames[..1], &[], "png", 1000, reuse())
                     })
                 });
-                assert_eq!(hit.fingerprint_work, (1, 0), "{count} cached frames");
+                assert_eq!(hit.misses.fingerprint_work, (1, 0), "{count} cached frames");
                 assert_eq!(hit.render_hits.len(), 1);
-                assert!(hit.render_index.is_empty());
-                assert!(hit.orphans.is_empty());
+                assert!(hit.misses.render_index.is_empty());
+                assert!(hit.misses.orphans.is_empty());
                 let fills_only = st.rtx(|readers| {
                     crate::with_scan_readers!(readers, |r| {
                         scan_split(&r, &[], &frames[..1], "png", 1000, reuse())
                     })
                 });
-                assert_eq!(fills_only.fingerprint_work, (0, 0));
-                assert!(fills_only.render_index.is_empty());
+                assert_eq!(fills_only.misses.fingerprint_work, (0, 0));
+                assert!(fills_only.misses.render_index.is_empty());
             }
         }
     }
@@ -3268,11 +3330,11 @@ mod tests {
                 scan_split(&r, &ids(&["2:0"]), &[], "png", 1000, reuse())
             })
         });
-        assert_eq!(miss.render_index.len(), frames.len());
-        assert_eq!(miss.fingerprint_work.0, frames.len() + 1);
-        assert!(miss.orphans.is_empty());
+        assert_eq!(miss.misses.render_index.len(), frames.len());
+        assert_eq!(miss.misses.fingerprint_work.0, frames.len() + 1);
+        assert!(miss.misses.orphans.is_empty());
         assert_eq!(
-            miss.fingerprint_memo_bytes,
+            miss.misses.fingerprint_memo_bytes,
             (frames.len() + 1) * SHA256_OUTPUT_LEN
         );
     }

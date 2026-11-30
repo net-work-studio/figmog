@@ -12,7 +12,8 @@
 //! only client would be fatal, and a broken stdout still shuts serve down.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::Write;
+use std::fs::File;
+use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -87,32 +88,72 @@ struct Conn {
 
 #[derive(Default)]
 struct Queue {
-    frames: VecDeque<String>,
-    /// Bytes queued plus the frame being written.
+    frames: VecDeque<Response>,
+    /// In-memory bytes queued or being written. Asset spools live on disk.
     bytes: usize,
     /// The writer removed one frame from `frames` but has not finished it.
     in_flight: bool,
+    /// At most one queued or in-flight spool per CLI connection.
+    asset: bool,
     /// No new frames; the writer exits once the queue is empty.
     closing: bool,
 }
 
+enum Response {
+    Frame(String),
+    Asset { spool: File, end: String },
+}
+
+impl Response {
+    fn queued_bytes(&self) -> usize {
+        match self {
+            Self::Frame(frame) | Self::Asset { end: frame, .. } => frame.len(),
+        }
+    }
+
+    fn write(self, stream: &UnixStream, deadline: Instant) -> bool {
+        match self {
+            Self::Frame(frame) => write_until(stream, frame.as_bytes(), deadline),
+            Self::Asset { mut spool, end } => {
+                let mut buffer = [0; WRITE_CHUNK];
+                loop {
+                    match spool.read(&mut buffer) {
+                        Ok(0) => return write_until(stream, end.as_bytes(), deadline),
+                        Ok(n) if write_until(stream, &buffer[..n], deadline) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                        _ => return false,
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Conn {
     fn enqueue(&self, frame: String) {
+        self.enqueue_response(Response::Frame(frame));
+    }
+
+    fn enqueue_response(&self, response: Response) {
         let mut queue = self.queue.lock().unwrap();
         if queue.closing {
             return;
         }
+        let bytes = response.queued_bytes();
+        let asset = matches!(response, Response::Asset { .. });
         let busy = queue.bytes > 0 || !queue.frames.is_empty();
-        if busy
-            && (queue.frames.len() + usize::from(queue.in_flight) >= MAX_QUEUED_FRAMES
-                || queue.bytes + frame.len() > MAX_QUEUED_BYTES)
+        if asset && queue.asset
+            || busy
+                && (queue.frames.len() + usize::from(queue.in_flight) >= MAX_QUEUED_FRAMES
+                    || queue.bytes + bytes > MAX_QUEUED_BYTES)
         {
             drop(queue);
             self.abort();
             return;
         }
-        queue.bytes += frame.len();
-        queue.frames.push_back(frame);
+        queue.asset |= asset;
+        queue.bytes += bytes;
+        queue.frames.push_back(response);
         self.wake.notify_one();
     }
 
@@ -136,7 +177,7 @@ impl Conn {
         let _ = self.stream.shutdown(Shutdown::Both);
     }
 
-    fn next_frame(&self) -> Option<String> {
+    fn next_frame(&self) -> Option<Response> {
         let mut queue = self.queue.lock().unwrap();
         loop {
             if let Some(frame) = queue.frames.pop_front() {
@@ -151,12 +192,17 @@ impl Conn {
     }
 
     fn run_writer(&self) {
-        while let Some(frame) = self.next_frame() {
-            let written = write_within(&self.stream, frame.as_bytes(), RESPONSE_DEADLINE);
+        while let Some(response) = self.next_frame() {
+            let bytes = response.queued_bytes();
+            let asset = matches!(response, Response::Asset { .. });
+            let written = response.write(&self.stream, Instant::now() + RESPONSE_DEADLINE);
             {
                 let mut queue = self.queue.lock().unwrap();
-                queue.bytes -= frame.len();
+                queue.bytes -= bytes;
                 queue.in_flight = false;
+                if asset {
+                    queue.asset = false;
+                }
             }
             if !written {
                 self.abort();
@@ -170,9 +216,8 @@ impl Conn {
     }
 }
 
-/// Write all of `bytes` within one overall `deadline`.
-fn write_within(stream: &UnixStream, bytes: &[u8], deadline: Duration) -> bool {
-    let deadline = Instant::now() + deadline;
+/// Write all of `bytes` before the response's original deadline.
+fn write_until(stream: &UnixStream, bytes: &[u8], deadline: Instant) -> bool {
     let mut written = 0;
     while written < bytes.len() {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -259,6 +304,19 @@ impl Connections {
         let conn = self.state.lock().unwrap().conns.get(&conn_id).cloned();
         if let Some(conn) = conn {
             conn.enqueue(frame);
+        }
+    }
+
+    pub(crate) fn has_asset_stream(&self, conn_id: u64) -> bool {
+        let conn = self.state.lock().unwrap().conns.get(&conn_id).cloned();
+        conn.is_some_and(|conn| conn.queue.lock().unwrap().asset)
+    }
+
+    /// Queue the whole transfer and its final response as one writer job.
+    pub(crate) fn send_asset(&self, conn_id: u64, spool: File, end: String) {
+        let conn = self.state.lock().unwrap().conns.get(&conn_id).cloned();
+        if let Some(conn) = conn {
+            conn.enqueue_response(Response::Asset { spool, end });
         }
     }
 
@@ -452,7 +510,9 @@ mod tests {
         let (server, _client) = UnixStream::pair().unwrap();
         let conn = bare_conn(server);
         conn.enqueue("in flight\n".into());
-        assert_eq!(conn.next_frame().as_deref(), Some("in flight\n"));
+        assert!(
+            matches!(conn.next_frame(), Some(Response::Frame(frame)) if frame == "in flight\n")
+        );
         for _ in 1..MAX_QUEUED_FRAMES {
             conn.enqueue("queued\n".into());
         }
@@ -590,12 +650,26 @@ mod tests {
     /// cut off once the response's overall deadline passes.
     #[test]
     fn a_trickle_reader_cannot_renew_the_response_deadline() {
+        assert_trickle_deadline(Response::Frame("x".repeat(32 << 20)));
+    }
+
+    #[test]
+    fn a_trickle_reader_cannot_renew_the_asset_stream_deadline() {
+        let spool = tempfile::tempfile().unwrap();
+        spool.set_len(32 << 20).unwrap();
+        assert_trickle_deadline(Response::Asset {
+            spool,
+            end: "success\n".into(),
+        });
+    }
+
+    fn assert_trickle_deadline(response: Response) {
         let (server, mut client) = UnixStream::pair().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let reader = {
             let stop = stop.clone();
             std::thread::spawn(move || {
-                let mut buf = [0u8; 512];
+                let mut buf = [0u8; 4096];
                 while !stop.load(Ordering::Relaxed) {
                     if matches!(client.read(&mut buf), Ok(0) | Err(_)) {
                         break;
@@ -606,7 +680,7 @@ mod tests {
         };
         let deadline = Duration::from_millis(300);
         let start = Instant::now();
-        let written = write_within(&server, &vec![b'x'; 32 << 20], deadline);
+        let written = response.write(&server, start + deadline);
         let elapsed = start.elapsed();
         stop.store(true, Ordering::Relaxed);
         drop(server);

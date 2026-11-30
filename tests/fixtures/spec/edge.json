@@ -110,7 +110,7 @@
               "x": 0,
               "y": 0,
               "width": 360,
-              "height": 872
+              "height": 932
             },
             "children": [
               {
@@ -1168,7 +1168,7 @@
                   "x": 16,
                   "y": 456,
                   "width": 328,
-                  "height": 208
+                  "height": 268
                 },
                 "children": [
                   {
@@ -1502,7 +1502,7 @@
                     "name": "Clamped",
                     "type": "TEXT",
                     "blendMode": "PASS_THROUGH",
-                    "characters": "Two lines at most, then an ellipsis cuts the rest of this sentence off.",
+                    "characters": "First\nSecond\nThird",
                     "fills": [
                       {
                         "type": "SOLID",
@@ -1536,8 +1536,26 @@
                       "textTruncation": "ENDING",
                       "maxLines": 2
                     },
-                    "characterStyleOverrides": [],
-                    "styleOverrideTable": {},
+                    "characterStyleOverrides": [
+                      1,
+                      1,
+                      1,
+                      1,
+                      1,
+                      1,
+                      1,
+                      1,
+                      1,
+                      1,
+                      1,
+                      1
+                    ],
+                    "styleOverrideTable": {
+                      "1": {
+                        "lineHeightPx": 36,
+                        "lineHeightUnit": "PIXELS"
+                      }
+                    },
                     "lineTypes": [
                       "NONE"
                     ],
@@ -1548,7 +1566,7 @@
                       "x": 16,
                       "y": 624,
                       "width": 200,
-                      "height": 40
+                      "height": 100
                     },
                     "layoutSizingHorizontal": "FIXED",
                     "layoutSizingVertical": "FIXED"
@@ -1626,7 +1644,7 @@
                 "cornerRadius": 8,
                 "absoluteBoundingBox": {
                   "x": 16,
-                  "y": 680,
+                  "y": 740,
                   "width": 120,
                   "height": 32
                 },
@@ -1659,7 +1677,7 @@
                     "layoutSizingVertical": "FIXED",
                     "absoluteBoundingBox": {
                       "x": 28,
-                      "y": 688,
+                      "y": 748,
                       "width": 16,
                       "height": 16
                     }
@@ -1711,7 +1729,7 @@
                     ],
                     "absoluteBoundingBox": {
                       "x": 52,
-                      "y": 688,
+                      "y": 748,
                       "width": 72,
                       "height": 16
                     },
@@ -1736,7 +1754,7 @@
                 "strokes": [],
                 "absoluteBoundingBox": {
                   "x": 16,
-                  "y": 728,
+                  "y": 788,
                   "width": 40,
                   "height": 40
                 },
@@ -1809,7 +1827,7 @@
                 "strokes": [],
                 "absoluteBoundingBox": {
                   "x": 16,
-                  "y": 784,
+                  "y": 844,
                   "width": 328,
                   "height": 16
                 },
@@ -1840,7 +1858,7 @@
                     "strokes": [],
                     "absoluteBoundingBox": {
                       "x": 16,
-                      "y": 784,
+                      "y": 844,
                       "width": 16,
                       "height": 16
                     },
@@ -1873,7 +1891,7 @@
                     "strokes": [],
                     "absoluteBoundingBox": {
                       "x": 328,
-                      "y": 784,
+                      "y": 844,
                       "width": 16,
                       "height": 16
                     },
@@ -1939,7 +1957,7 @@
                 },
                 "absoluteBoundingBox": {
                   "x": 16,
-                  "y": 816,
+                  "y": 876,
                   "width": 120,
                   "height": 40
                 },
@@ -1970,7 +1988,7 @@
                     "strokes": [],
                     "absoluteBoundingBox": {
                       "x": 112,
-                      "y": 832,
+                      "y": 892,
                       "width": 16,
                       "height": 16
                     },
@@ -2008,7 +2026,7 @@
                     "strokes": [],
                     "absoluteBoundingBox": {
                       "x": 20,
-                      "y": 820,
+                      "y": 880,
                       "width": 8,
                       "height": 8
                     },
@@ -2078,7 +2096,7 @@
             "strokes": [],
             "absoluteBoundingBox": {
               "x": 0,
-              "y": 1000,
+              "y": 1060,
               "width": 120,
               "height": 32
             },
@@ -2109,7 +2127,7 @@
                 "strokes": [],
                 "absoluteBoundingBox": {
                   "x": 0,
-                  "y": 1000,
+                  "y": 1060,
                   "width": 120,
                   "height": 32
                 },

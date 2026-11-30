@@ -46,8 +46,9 @@ pub(super) fn cmd_images(
     let out_dir = out.unwrap_or_else(|| PathBuf::from("figmog-images"));
 
     let fetched = if let Some(root) = socket_root
-        && let Some(result) = socket::try_images_call(
+        && let Some(result) = socket::try_call(
             root,
+            "figmog_images",
             json!({
                 "ids": ids,
                 "format": format,
@@ -165,15 +166,14 @@ fn fetch_direct(
 
 /// Decode a socket-routed `figmog_images` tool result (the raw MCP
 /// `{"content": [...], "isError": ...}` object — see
-/// `socket::try_images_call`'s own doc comment for why this bypasses the
-/// generic `interpret_call_response`) back into [`Fetched`] rows: the
-/// manifest lives in `content[0]`'s text (always present, always first —
+/// `socket::try_call`) back into [`Fetched`] rows. The manifest lives in
+/// `content[0]`'s text (always present, always first —
 /// `images::to_mcp_content`'s own ordering contract), and every
 /// `image`/oversized-`text` block after it carries the same `id`/`ref` tag
 /// as its manifest row, matched by that tag rather than by position (an
 /// oversized item's block is `text`, not `image`, at whatever position it
 /// falls — see `images::to_mcp_content`).
-pub(super) fn from_socket_result(result: Value) -> Result<Vec<Fetched>, String> {
+fn from_socket_result(result: Value) -> Result<Vec<Fetched>, String> {
     if result.get("isError").and_then(Value::as_bool) == Some(true) {
         let msg = result["content"][0]["text"]
             .as_str()

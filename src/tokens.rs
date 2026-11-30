@@ -108,12 +108,18 @@ pub struct ExportOptions {
     /// root mode, `""` to leave the mode out, else the mode's selector.
     /// Modes not named here get the default mapping.
     pub modes: BTreeMap<String, String>,
+    /// Local config and CLI overrides, from lowest to highest priority.
+    pub(crate) mode_overrides: Vec<(String, String)>,
 }
 
 impl ExportOptions {
     /// As the `tokens` argument of `figmog_spec`: `{format, modes}`.
     pub fn to_json(&self) -> Value {
-        serde_json::json!({"format": self.format.as_str(), "modes": self.modes})
+        let mut options = serde_json::json!({"format": self.format.as_str(), "modes": self.modes});
+        if !self.mode_overrides.is_empty() {
+            options["mode_overrides"] = serde_json::json!(self.mode_overrides);
+        }
+        options
     }
 
     /// The `tokens` argument of `figmog_spec` (`{format?, modes?}`), each
@@ -143,9 +149,32 @@ impl ExportOptions {
                         opts.modes.insert(k.clone(), sel.to_string());
                     }
                 }
+                "mode_overrides" => {
+                    let pairs = v.as_array().ok_or(
+                        "tokens.mode_overrides: expected a list of [mode, selector] pairs",
+                    )?;
+                    for pair in pairs {
+                        let Some([key, selector]) = pair.as_array().map(Vec::as_slice) else {
+                            return Err(
+                                "tokens.mode_overrides: expected a [mode, selector] pair".into()
+                            );
+                        };
+                        let key = key
+                            .as_str()
+                            .ok_or("tokens.mode_overrides: expected a mode key string")?;
+                        let selector = selector
+                            .as_str()
+                            .ok_or("tokens.mode_overrides: expected a selector string")?;
+                        check_mode_key(key)
+                            .and_then(|()| check_mode_selector(selector))
+                            .map_err(|e| format!("tokens.mode_overrides: {e}"))?;
+                        opts.mode_overrides
+                            .push((key.to_string(), selector.to_string()));
+                    }
+                }
                 other => {
                     return Err(format!(
-                        "tokens: unknown key {other:?} (expected format, modes)"
+                        "tokens: unknown key {other:?} (expected format, modes, mode_overrides)"
                     ));
                 }
             }
@@ -1102,7 +1131,11 @@ fn resolve_modes(
     }
     // Collection key → mode → configured selector.
     let mut wanted: BTreeMap<&str, BTreeMap<&str, &str>> = BTreeMap::new();
-    for (key, selector) in &opts.modes {
+    for (key, selector) in opts.modes.iter().chain(
+        opts.mode_overrides
+            .iter()
+            .map(|(key, selector)| (key, selector)),
+    ) {
         check_mode_key(key)
             .and_then(|()| check_mode_selector(selector))
             .map_err(|e| format!("mode mapping: {e}"))?;

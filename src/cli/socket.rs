@@ -213,32 +213,29 @@ pub(super) fn tools_rows(tools: &[Value]) -> Value {
     Value::Array(rows)
 }
 
-/// Like [`try_call`], but for `figmog_images` specifically (v0.0.2 spec
-/// §5): returns the raw MCP `result` object (`{"content": [...],
-/// "isError": ...}`) rather than the unwrapped domain `Value` of other
-/// local tools. `figmog_images`'s content mixes a text manifest block
-/// with per-item payload blocks — `image` (base64, raster formats) or
-/// `text` (raw markup, SVG — see `images::to_mcp_content`'s own doc
-/// comment) — `interpret_call_response`'s "parse `content[0]`'s text as
-/// figmog's own JSON" contract only fits the single-text-block shape
-/// every other local tool returns, so `cli::images` (the only caller)
-/// needs the whole array to decode the payload blocks and write files
-/// itself.
-pub(super) fn try_images_call(route: &Route, args: Value) -> Option<Result<Value, String>> {
+/// An asset call has one private socket and consumes its chunks as they
+/// arrive. The final response confirms the transfer completed.
+pub(super) fn try_assets_call(
+    route: &Route,
+    args: Value,
+    mut receive: impl FnMut(&Value) -> Result<(), String>,
+) -> Option<Result<(), String>> {
     with_client(route, |client| {
-        let resp = send_and_recv(
-            client,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {"name": "figmog_images", "arguments": args.clone()},
-            }),
-        )?;
-        if let Some(err) = resp.get("error") {
-            return Err(Failure::Error(protocol_error_message(err)));
+        let tool = crate::serve::ASSET_STREAM;
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": tool, "arguments": args}});
+        // Preparing a batch can require several downloads before the
+        // writer gets it, like a routed write that waits for its worker.
+        let resp = send_and_recv_with(client, &request, WRITE_TIMEOUT, |notice| {
+            if notice["method"] == crate::serve::asset_stream::ASSET_PART {
+                receive(&notice["params"])?;
+            }
+            Ok(())
+        })?;
+        if interpret_call_response(tool, resp)?["streamed"] != true {
+            return Err("serve did not complete the asset stream".to_string().into());
         }
-        Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+        Ok(())
     })
 }
 
@@ -373,7 +370,7 @@ fn write_once(client: Client, tool: &str, frame: &str) -> Result<Value, Failure>
                 "outcome unknown: figmog serve did not acknowledge or answer this write ({cause}); it may or may not have been applied — inspect the mirror (figmog status) before retrying"
             ),
         };
-        let line = match read_frame(&mut reader) {
+        let line = match read_frame(&mut reader, WRITE_TIMEOUT) {
             Ok(line) => line,
             Err(e) if e.starts_with("figmog serve did not respond") => {
                 return Err(Failure::Error(unknown(
@@ -446,13 +443,22 @@ fn tools_list_over(client: Client) -> Result<Vec<Value>, Failure> {
 /// skipped until the response to `frame`'s own id arrives (NWS-2959). A
 /// "not accepted" answer from a closing owner is [`Failure::NotAccepted`].
 fn send_and_recv(client: Client, frame: &Value) -> Result<Value, Failure> {
+    send_and_recv_with(client, frame, SOCKET_TIMEOUT, |_| Ok(()))
+}
+
+fn send_and_recv_with(
+    client: Client,
+    frame: &Value,
+    read_timeout: Duration,
+    mut receive: impl FnMut(&Value) -> Result<(), String>,
+) -> Result<Value, Failure> {
     let Client {
         mut reader,
         mut writer,
         ..
     } = client;
     writer
-        .set_read_timeout(Some(SOCKET_TIMEOUT))
+        .set_read_timeout(Some(read_timeout))
         .map_err(|e| e.to_string())?;
     writer
         .set_write_timeout(Some(SOCKET_TIMEOUT))
@@ -465,7 +471,7 @@ fn send_and_recv(client: Client, frame: &Value) -> Result<Value, Failure> {
 
     let id = frame.get("id").cloned().unwrap_or(Value::Null);
     loop {
-        let line = read_frame(&mut reader)?;
+        let line = read_frame(&mut reader, read_timeout)?;
         let resp = crate::deep_json::from_str(&line)
             .map_err(|e| format!("serve socket sent invalid JSON: {e}"))?;
         if is_response_to(&resp, &id) {
@@ -474,6 +480,7 @@ fn send_and_recv(client: Client, frame: &Value) -> Result<Value, Failure> {
             }
             return Ok(resp.into_inner());
         }
+        receive(&resp)?;
     }
 }
 
@@ -492,7 +499,7 @@ fn is_response_to(resp: &Value, id: &Value) -> bool {
 }
 
 /// One newline-terminated frame from serve, as text.
-fn read_frame(reader: &mut BufReader<UnixStream>) -> Result<String, String> {
+fn read_frame(reader: &mut BufReader<UnixStream>, timeout: Duration) -> Result<String, String> {
     let mut line = String::new();
     let n = reader.read_line(&mut line).map_err(|e| {
         // Review m2: a timed-out read (the timeout set above) reads as a
@@ -506,7 +513,7 @@ fn read_frame(reader: &mut BufReader<UnixStream>) -> Result<String, String> {
         ) {
             format!(
                 "figmog serve did not respond within {}s (is it wedged? try --no-socket)",
-                SOCKET_TIMEOUT.as_secs()
+                timeout.as_secs()
             )
         } else {
             format!("reading from serve socket: {e}")

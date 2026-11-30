@@ -651,6 +651,100 @@ fn project_export_check_and_diff() {
     figmog_in(root).args(["tokens", "check"]).assert().success();
 }
 
+#[test]
+fn token_mode_overrides_resolve_ids_before_applying_precedence() {
+    let dir = project("\n[tokens.modes]\n\"Theme/Dark\" = \".from-project\"\n");
+    let root = dir.path();
+    import_in(root, &fixtures().join("modes.json"));
+
+    let args = ["--mode", "Theme/3:1=.from-cli"];
+    let exported = figmog_in(root)
+        .args(["tokens", "export", "--stdout"])
+        .args(args)
+        .assert()
+        .success();
+    let css = String::from_utf8_lossy(&exported.get_output().stdout);
+    assert!(css.contains(".from-cli {"), "{css}");
+    assert!(!css.contains(".from-project {"), "{css}");
+
+    fs::write(
+        root.join("figmog.local.toml"),
+        "[tokens.modes]\n\"Theme/3:1\" = \".from-local\"\n",
+    )
+    .unwrap();
+    let exported = figmog_in(root)
+        .args(["tokens", "export", "--stdout"])
+        .assert()
+        .success();
+    let css = String::from_utf8_lossy(&exported.get_output().stdout);
+    assert!(css.contains(".from-local {"), "{css}");
+    assert!(!css.contains(".from-project {"), "{css}");
+
+    let args = [
+        "--mode",
+        "Theme/Dark=.earlier",
+        "--mode",
+        "Theme/3:1=.from-cli",
+    ];
+    figmog_in(root)
+        .args(["tokens", "export"])
+        .args(args)
+        .assert()
+        .success();
+    let css = fs::read_to_string(root.join("styles/figmog-tokens.css")).unwrap();
+    assert!(css.contains(".from-cli {"), "{css}");
+    assert!(
+        !css.contains(".earlier {") && !css.contains(".from-local {"),
+        "{css}"
+    );
+    figmog_in(root)
+        .args(["tokens", "check"])
+        .args(args)
+        .assert()
+        .success();
+    let comparison = figmog_in(root)
+        .args(["tokens", "diff"])
+        .args(args)
+        .assert()
+        .success();
+    let comparison: Value = serde_json::from_slice(&comparison.get_output().stdout).unwrap();
+    assert_eq!(comparison["status"], "up_to_date");
+}
+
+#[test]
+fn settings_token_options_preserve_local_mode_precedence_in_spec() {
+    let dir = project("\n[tokens.modes]\n\"Theme/Dark\" = \".from-project\"\n");
+    let root = dir.path();
+    fs::write(
+        root.join("figmog.local.toml"),
+        "[tokens.modes]\n\"Theme/3:1\" = '[data-theme=\"dark\"]'\n",
+    )
+    .unwrap();
+    let document = root.join("document.json");
+    fs::write(&document, common::fixture_other().to_string()).unwrap();
+    figmog_in(root)
+        .args(["pull", "--from-file"])
+        .arg(document)
+        .assert()
+        .success();
+    import_in(root, &fixtures().join("modes.json"));
+
+    let settings = figmog_in(root).args(["settings"]).assert().success();
+    let settings: Value = serde_json::from_slice(&settings.get_output().stdout).unwrap();
+    let spec = figmog_in(root).args(["spec", "1:1"]).assert().success();
+    let spec: Value = serde_json::from_slice(&spec.get_output().stdout).unwrap();
+    assert_eq!(spec["tokens_snapshot"]["theme"]["dark_mode_id"], "3:1");
+
+    let args = json!({"id": "1:1", "tailwind": true, "tokens": settings["tokens"]});
+    let explicit = figmog_in(root)
+        .args(["call", "figmog_spec", "--no-upstream", "--args"])
+        .arg(args.to_string())
+        .assert()
+        .success();
+    let explicit: Value = serde_json::from_slice(&explicit.get_output().stdout).unwrap();
+    assert_eq!(explicit, spec);
+}
+
 /// `[tokens] format` and `[tokens.modes]` in figmog.toml drive every
 /// subcommand; `--format`/`--mode` override them; figmog.local.toml
 /// overrides single keys.
