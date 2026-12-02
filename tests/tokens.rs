@@ -301,7 +301,7 @@ fn plain_css_drops_the_tailwind_theme_and_keeps_every_mode() {
 
 #[test]
 fn explicit_modes_are_validated() {
-    let (_dir, db) = imported(&fixtures().join("variables.json"));
+    let (dir, db) = imported(&fixtures().join("variables.json"));
     let out = common::command()
         .args([
             "--db",
@@ -319,14 +319,17 @@ fn explicit_modes_are_validated() {
         stderr.contains(r#"mode mapping \"Theme/Night\" names no collection mode"#),
         "{stderr}"
     );
-    for bad in ["Theme/Dark", "Theme/Dark=.a, .b"] {
+    let out_path = dir.path().join("invalid.css");
+    for bad in ["Theme/Dark", "Theme/Dark=.a, .b", "Theme/Dark=[data-theme"] {
         let out = common::command()
-            .args(["--db", &db, "tokens", "export", "--mode", bad])
+            .args(["--db", &db, "tokens", "export", "--mode", bad, "--out"])
+            .arg(&out_path)
             .assert()
             .failure()
             .code(1);
         let stderr = String::from_utf8_lossy(&out.get_output().stderr).to_string();
         assert!(stderr.contains("--mode"), "{bad}: {stderr}");
+        assert!(!out_path.exists(), "{bad}");
     }
     // Swapping the modes is allowed and changes which mode is :root.
     let out = common::command()
@@ -800,17 +803,22 @@ fn figmog_toml_sets_the_format_and_the_mode_mapping() {
     );
 
     // A malformed mapping is a figmog.toml error with its line.
-    fs::write(
-        root.join("figmog.toml"),
-        "[files]\ndefault = \"figmogtokensfixture123\"\n[tokens.modes]\n\"Brand/Globex\" = \".a, .b\"\n",
-    )
-    .unwrap();
-    let bad = figmog_in(root)
-        .args(["tokens", "export"])
-        .assert()
-        .failure();
-    let stderr = String::from_utf8_lossy(&bad.get_output().stderr).to_string();
-    assert!(stderr.contains("figmog.toml:4: tokens.modes:"), "{stderr}");
+    for selector in [".a, .b", "[data-brand"] {
+        fs::write(
+            root.join("figmog.toml"),
+            format!(
+                "[files]\ndefault = \"figmogtokensfixture123\"\n[tokens.modes]\n\"Brand/Globex\" = \"{selector}\"\n[stack]\ntokens = \"styles/figmog-tokens.css\"\n"
+            ),
+        )
+        .unwrap();
+        let bad = figmog_in(root)
+            .args(["tokens", "export"])
+            .assert()
+            .failure();
+        let stderr = String::from_utf8_lossy(&bad.get_output().stderr).to_string();
+        assert!(stderr.contains("figmog.toml:4: tokens.modes:"), "{stderr}");
+        assert_eq!(fs::read_to_string(&token_file).unwrap(), golden);
+    }
 }
 
 #[test]

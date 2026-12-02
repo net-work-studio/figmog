@@ -47,6 +47,7 @@ pub(crate) type ImageReply = Box<dyn FnOnce(Result<Vec<crate::images::ImageItem>
 pub(crate) enum ImageDelivery {
     Collect(ImageReply),
     Spool {
+        revision: Box<crate::model::FileMeta>,
         cancelled: Arc<AtomicBool>,
         reply: Box<dyn FnOnce(Result<File, String>) + Send>,
     },
@@ -1380,7 +1381,12 @@ fn open_session_inner(
                         let file = network_key.as_deref();
                         let download = &crate::api::download_bytes;
                         let scale_milli = images::scale_milli(scale);
-                        if let ImageDelivery::Spool { cancelled, .. } = &delivery {
+                        if let ImageDelivery::Spool {
+                            revision,
+                            cancelled,
+                            ..
+                        } = &delivery
+                        {
                             let check_client = || {
                                 if cancelled.load(Ordering::Relaxed) {
                                     Err("asset transfer's socket closed".to_string())
@@ -1398,6 +1404,10 @@ fn open_session_inner(
                             };
                             let misses = st.rtx(
                                 |(_, ((nodes, ..), _, _, _, _, _, meta, _, _, images, pins, _))| {
+                                    crate::assets::require_export_revision(
+                                        meta.get(&0).as_ref(),
+                                        revision,
+                                    )?;
                                     images::scan_with(
                                         &nodes,
                                         &meta,

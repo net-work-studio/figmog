@@ -209,7 +209,46 @@ pub fn check_mode_selector(selector: &str) -> Result<(), String> {
             "{selector:?} is not one CSS selector (no surrounding spaces, `,`, `{{`, `}}`, `;`, `@` or comments; \":root\" for the root mode, \"\" to leave the mode out)"
         ));
     }
+    if !selector_delimiters_balanced(selector) {
+        return Err(format!(
+            "{selector:?} is not one CSS selector (check brackets, parentheses, quotes and escapes)"
+        ));
+    }
     Ok(())
+}
+
+/// A structural check, leaving the selector grammar to the browser. A
+/// delimiter inside a CSS string or preceded by an escape is literal.
+fn selector_delimiters_balanced(selector: &str) -> bool {
+    let mut closes = Vec::new();
+    let mut quote = None;
+    let mut chars = selector.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if chars.next().is_none() {
+                return false;
+            }
+            continue;
+        }
+        if let Some(end) = quote {
+            if c == end {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => quote = Some(c),
+            '[' => closes.push(']'),
+            '(' => closes.push(')'),
+            ']' | ')' => {
+                if closes.pop() != Some(c) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    closes.is_empty() && quote.is_none()
 }
 
 /// `--mode "<collection>/<mode>=<selector>"` (split at the first `=`).
@@ -1959,10 +1998,29 @@ mod tests {
         );
         assert!(parse_mode_arg("Theme=:root").is_err());
         assert!(parse_mode_arg("Theme/Dark").is_err());
-        for bad in [".a, .b", ".a { x }", " .a", ".a /* x */", "@media x"] {
+        for bad in [
+            ".a, .b",
+            ".a { x }",
+            " .a",
+            ".a /* x */",
+            "@media x",
+            "[data-theme",
+            "[data-theme='dark]",
+            ":where(.dark",
+            ":where([data-theme=dark)]",
+            ".dark]",
+            ".dark\\",
+        ] {
             assert!(check_mode_selector(bad).is_err(), "{bad}");
         }
-        assert!(check_mode_selector(".dark").is_ok());
+        for good in [
+            ".dark",
+            "main > :where(:is([data-theme='dark']))",
+            r#"[data-mode="dark\"[)]"]"#,
+            r".mode\[literal\]",
+        ] {
+            assert!(check_mode_selector(good).is_ok(), "{good}");
+        }
         assert_eq!(Format::parse("css").unwrap(), Format::Css);
         assert!(Format::parse("dtcg").unwrap_err().contains("supported"));
     }

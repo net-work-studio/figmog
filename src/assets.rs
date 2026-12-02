@@ -34,8 +34,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use fold::stream::Readable;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::deep_json::OwnedValue;
+use crate::dispatch::{ReadCommand, RootReaders};
+use crate::model::FileMeta;
 use crate::project::{AssetSettings, ComponentLang, check_project_path};
 use crate::svg::Sanitized;
 
@@ -191,7 +196,7 @@ pub(crate) fn component_name(prefix: &str, raw: &str) -> Result<String, String> 
 // ---- finding icons and image fills ----
 
 /// What the component inventory (`figmog_components`) says about a node.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub(crate) struct Inventory {
     /// Component node id → its published key.
     pub(crate) keys: BTreeMap<String, String>,
@@ -228,7 +233,7 @@ impl Inventory {
 }
 
 /// One icon found under an icon root.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct IconSource {
     pub(crate) node_id: String,
     /// The Figma name shown in the manifest (`Set / Variant` for a
@@ -350,6 +355,65 @@ pub(crate) fn find_image_fills(tree: &Value, out: &mut BTreeMap<String, BTreeSet
     for c in tree["children"].as_array().into_iter().flatten() {
         find_image_fills(c, out);
     }
+}
+
+/// Everything asset planning reads from one mirror snapshot.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ExportInventory {
+    pub(crate) revision: FileMeta,
+    pub(crate) inventory: Inventory,
+    pub(crate) icons: Vec<IconSource>,
+    pub(crate) fills: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl ExportInventory {
+    pub(crate) fn read<R: Readable>(
+        readers: &RootReaders<'_, R>,
+        icon_roots: &[String],
+        image_roots: &[String],
+    ) -> Result<Self, String> {
+        let (_, _, _, _, _, _, meta, ..) = readers;
+        let revision = meta.get(&0).ok_or("no mirror here — run `figmog pull`")?;
+        let inventory =
+            Inventory::from_components(&ReadCommand::Components.execute(readers, None)?);
+        let subtree = |id: &str| {
+            ReadCommand::Subtree {
+                id: id.into(),
+                depth: None,
+                fields: None,
+                resolve_vars: false,
+            }
+            .execute(readers, None)
+            .map(OwnedValue)
+        };
+        let mut icons = Vec::new();
+        for root in icon_roots {
+            let tree = subtree(root)?;
+            icons.extend(find_icons(&tree, &inventory));
+        }
+        let mut fills = BTreeMap::new();
+        for root in image_roots {
+            let tree = subtree(root)?;
+            find_image_fills(&tree, &mut fills);
+        }
+        Ok(Self {
+            revision,
+            inventory,
+            icons,
+            fills,
+        })
+    }
+}
+
+/// The byte fetch must scan the same file revision as the export inventory.
+pub(crate) fn require_export_revision(
+    actual: Option<&FileMeta>,
+    expected: &FileMeta,
+) -> Result<(), String> {
+    if actual == Some(expected) {
+        return Ok(());
+    }
+    Err("the mirror changed while planning the asset export; rerun `figmog assets export`".into())
 }
 
 // ---- generated code ----

@@ -1617,9 +1617,8 @@ an MCP client), `src/cli/images.rs` (`images`, §15),
 `figmog_vars` read, then rendered as CSS and compared with the token
 file), and `src/cli/map.rs` (`map check|coverage`, §18 — `coverage` mapped
 onto the `figmog_components` read, then compared with `figmog.map.json`),
-and `src/cli/assets.rs` (`assets export`, §19 — the `figmog_subtree` and
-`figmog_components` reads plus `figmog_images`, then files written into
-the project).
+and `src/cli/assets.rs` (`assets export`, §19 — inventory and subtree
+reads from one snapshot, then image fetches and project file writes).
 `src/cli/auth.rs` handles credential commands and hidden terminal input;
 `src/auth.rs` owns credential resolution and native storage.
 
@@ -2099,10 +2098,11 @@ Every key is optional; a missing key is its default:
 `[tokens.modes]` (NWS-2948) maps variable-collection modes to the
 selectors `figmog tokens` writes them under, one `"<collection>/<mode>" =
 "<selector>"` per mode: `":root"` makes it the collection's root mode,
-`""` leaves it out, anything else must be one CSS selector (no surrounding
-spaces, `,`, `{`, `}`, `;`, `@` or comments). Keys must contain a `/`;
-whether they name a real mode is checked against the snapshot at export
-time (§9 "Token export, diff and check"). Modes not named keep the default mapping.
+`""` leaves it out, and anything else must be one CSS selector. The
+validator rejects unbalanced brackets, parentheses and quotes, a trailing
+escape, and surrounding spaces, `,`, `{`, `}`, `;`, `@` or comments. Keys must
+contain a `/` and are checked against the snapshot at export time (§9
+"Token export, diff and check"). Modes not named keep the default mapping.
 `figmog.local.toml` replaces single mappings. `figmog init` writes neither
 `[tokens]` table, nor `[assets]` (§19).
 
@@ -3069,11 +3069,13 @@ gradient, mask, clip-path and filter references separate. Components need React 
 `aria-hidden` unless given `aria-label`/`aria-labelledby`, and spread
 their props last (`className`, `width`, … override).
 
-**Reads and routing.** The roots' `figmog_subtree` and the
-`figmog_components` inventory (component keys, set names), then the
-renders and fills — through a running serve's socket when one answers
-(the shared owner holds the store), else from the store opened directly,
-like `figmog images`: cache hits cost nothing, misses spend Figma API
+**Reads and routing.** Asset planning reads the roots' subtrees and the
+component inventory (component keys, set names) from one snapshot. Every
+render or fill fetch checks that revision before scanning the cache or
+accessing Figma. If a pull changes the mirror before a fetch, the export
+stops before writing project files. Both phases use a running serve's
+socket when one answers (the shared owner holds the store), else the
+store opens directly. Cache hits cost nothing. Misses spend Figma API
 budget and need a token. `assets` writes into the project, so it doesn't
 take `--db`. The file worker stages bounded frames in an unlinked spool
 and releases the mirror before delivery. The socket writer sends the spool

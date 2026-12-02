@@ -3,14 +3,12 @@
 //! `figmog spec` reads — all inside the project, as `[assets]` in
 //! `figmog.toml` says ([`crate::project::AssetSettings`]).
 //!
-//! **Reads.** The icon and image roots' subtrees (`figmog_subtree`) and
-//! the component inventory (`figmog_components`), then the icons' SVG
-//! renders and the image fills — through a running serve's socket when
-//! one answers (`figmog_images`, fills with `renders: false`), else from
-//! the store opened directly, exactly like `figmog images`: cache hits
-//! (pinned to the mirrored version, NWS-2960) cost nothing; misses spend
-//! Figma API budget and need a token. Everything between the reads and
-//! the files is pure ([`crate::assets::plan`]).
+//! **Reads.** The icon and image subtrees and component inventory come
+//! from one snapshot. SVG renders and image fills are fetched for that
+//! revision, through a running serve's socket or from the local store.
+//! Cache hits cost nothing. Misses spend Figma API budget and need a
+//! token. Everything between the reads and the files is pure
+//! ([`crate::assets::plan`]).
 //!
 //! **Writes.** Every target is checked before anything is written: it must
 //! be inside the project with no symlink anywhere on its path (the file or
@@ -30,9 +28,11 @@ use serde_json::{Value, json};
 
 use super::{Db, socket, write_json};
 use crate::api::{FigmaApi, UreqApi};
-use crate::assets::{self, AssetIndex, IconInput, ImageInput, Inventory, Kind, Plan, Sources};
-use crate::dispatch::ReadCommand;
+use crate::assets::{
+    self, AssetIndex, ExportInventory, IconInput, ImageInput, Kind, Plan, Sources,
+};
 use crate::images;
+use crate::model::FileMeta;
 use crate::project::{Layout, check_project_path};
 
 #[derive(Subcommand)]
@@ -85,13 +85,6 @@ impl AssetsCommand {
         }
         Ok(files.pop_first())
     }
-}
-
-/// What the reads returned.
-struct Fetched {
-    icon_trees: Vec<Value>,
-    image_trees: Vec<Value>,
-    inventory: Value,
 }
 
 /// Rendered or fetched bytes by node id / imageRef, or why not.
@@ -184,15 +177,12 @@ pub(super) fn run(
         Some((route, fetched)) => (Some(route), fetched?),
         None => (None, read_direct(db, &sources)?),
     };
-    let inventory = Inventory::from_components(&fetched.inventory);
-    let mut sources_found = Vec::new();
-    for tree in &fetched.icon_trees {
-        sources_found.extend(assets::find_icons(tree, &inventory));
-    }
-    let mut fills: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for tree in &fetched.image_trees {
-        assets::find_image_fills(tree, &mut fills);
-    }
+    let ExportInventory {
+        revision,
+        inventory,
+        icons: sources_found,
+        fills,
+    } = fetched;
     let icon_ids: Vec<String> = sources_found
         .iter()
         .map(|s| s.node_id.clone())
@@ -207,8 +197,8 @@ pub(super) fn run(
         .into_iter()
         .collect();
     let (renders, blobs) = match route {
-        Some(route) => fetch_routed(route, db, &icon_ids, &fill_nodes)?,
-        None => fetch_direct(db, &icon_ids, &fill_nodes)?,
+        Some(route) => fetch_routed(route, db, &icon_ids, &fill_nodes, &revision)?,
+        None => fetch_direct(db, &icon_ids, &fill_nodes, &revision)?,
     };
 
     let missing = |what: &str| Err(format!("no {what} was returned"));
@@ -293,34 +283,9 @@ fn previous_manifest(
     }
 }
 
-fn subtree_read(id: &str) -> ReadCommand {
-    ReadCommand::Subtree {
-        id: id.to_string(),
-        depth: None,
-        fields: None,
-        resolve_vars: false,
-    }
-}
-
-fn read_direct(db: &Db, sources: &Sources) -> Result<Fetched, String> {
+fn read_direct(db: &Db, sources: &Sources) -> Result<ExportInventory, String> {
     let st = db.open(|path| crate::open_store!(path))?;
-    let fetched = st.rtx(|r| -> Result<Fetched, String> {
-        let read = |ids: &[String]| -> Result<Vec<Value>, String> {
-            ids.iter()
-                .map(|id| subtree_read(id).execute(&r, db.key.as_deref()))
-                .collect()
-        };
-        let icon_trees = read(&sources.icons)?;
-        let image_trees = read(&sources.images)?;
-        let inventory = ReadCommand::Components.execute(&r, db.key.as_deref())?;
-        Ok(Fetched {
-            icon_trees,
-            image_trees,
-            inventory,
-        })
-    })?;
-    drop(st);
-    Ok(fetched)
+    st.rtx(|r| ExportInventory::read(&r, &sources.icons, &sources.images))
 }
 
 /// The reads through a running serve; `None` when none answers.
@@ -328,33 +293,14 @@ fn read_routed(
     route: &socket::Route,
     db: &Db,
     sources: &Sources,
-) -> Option<Result<Fetched, String>> {
-    let call = |read: ReadCommand| -> Option<Result<Value, String>> {
-        let (tool, mut args) = read.to_tool_call();
-        if let Some(key) = &db.key {
-            args["file"] = json!(key);
-        }
-        socket::try_call(route, tool, args)
-    };
-    let inventory = match call(ReadCommand::Components)? {
-        Ok(inventory) => inventory,
-        Err(e) => return Some(Err(e)),
-    };
-    let read = |ids: &[String]| -> Result<Vec<Value>, String> {
-        ids.iter()
-            .map(|id| {
-                call(subtree_read(id))
-                    .unwrap_or_else(|| Err("the running figmog serve went away; retry".into()))
-            })
-            .collect()
-    };
-    Some((|| {
-        Ok(Fetched {
-            icon_trees: read(&sources.icons)?,
-            image_trees: read(&sources.images)?,
-            inventory,
-        })
-    })())
+) -> Option<Result<ExportInventory, String>> {
+    let args = json!({"file": db.key, "icons": sources.icons, "images": sources.images});
+    Some(
+        socket::try_call(route, crate::serve::ASSET_INVENTORY, args)?.and_then(|value| {
+            serde_json::from_value(value)
+                .map_err(|error| format!("reading asset inventory: {error}"))
+        }),
+    )
 }
 
 /// One item of an images result as bytes, by its node id or imageRef.
@@ -370,11 +316,16 @@ fn fetch_direct(
     db: &Db,
     icon_ids: &[String],
     fill_nodes: &[String],
+    revision: &FileMeta,
 ) -> Result<(Blobs, Blobs), String> {
     if icon_ids.is_empty() && fill_nodes.is_empty() {
         return Ok((Blobs::new(), Blobs::new()));
     }
     let mut st = db.open(|path| crate::open_store!(path))?;
+    // This handle excludes other writers until both scans are complete.
+    st.rtx(|(_, _, _, _, _, _, meta, ..)| {
+        assets::require_export_revision(meta.get(&0).as_ref(), revision)
+    })?;
     let token = match db.key {
         Some(_) => crate::auth::token()?,
         None => None,
@@ -446,6 +397,7 @@ fn fetch_routed(
     db: &Db,
     icon_ids: &[String],
     fill_nodes: &[String],
+    revision: &FileMeta,
 ) -> Result<(Blobs, Blobs), String> {
     let call = |args: Value| -> Result<Blobs, String> {
         let mut blobs = Blobs::new();
@@ -475,12 +427,14 @@ fn fetch_routed(
     let renders = if icon_ids.is_empty() {
         Blobs::new()
     } else {
-        call(json!({"ids": icon_ids, "format": "svg", "file": db.key}))?
+        call(json!({"ids": icon_ids, "format": "svg", "file": db.key, "revision": revision}))?
     };
     let fills = if fill_nodes.is_empty() {
         Blobs::new()
     } else {
-        call(json!({"ids": fill_nodes, "format": "png", "renders": false, "file": db.key}))?
+        call(
+            json!({"ids": fill_nodes, "format": "png", "renders": false, "file": db.key, "revision": revision}),
+        )?
     };
     Ok((renders, fills))
 }
