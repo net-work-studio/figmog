@@ -174,6 +174,35 @@ describe("attributes", () => {
     );
   });
 
+  test("keeps marker mappings scoped to each server sharing an inline plugin", async (t) => {
+    const inline = config({ attributes: true, bridge: false }, {
+      optimizeDeps: { noDiscovery: true },
+      server: { middlewareMode: true, ws: false },
+    });
+    const start = async (name: string): Promise<ViteDevServer> => {
+      const root = join(work, `shared-markers-${name}`);
+      await mkdir(join(root, "src"), { recursive: true });
+      await writeFile(join(root, "src", "Card.jsx"), "export const Card = () => <article/>;");
+      await writeFile(join(root, "figmog.map.json"), JSON.stringify({
+        components: [{
+          figma: { component: `marker-${name}` },
+          code: { path: "src/Card.jsx", export: "Card" },
+        }],
+      }));
+      const dev = await createServer({ ...inline, root });
+      t.after(() => dev.close());
+      return dev;
+    };
+
+    const first = await start("first");
+    assert.match((await first.transformRequest("/src/Card.jsx"))?.code ?? "", /"data-figmog": "component:marker-first"/);
+
+    const second = await start("second");
+    assert.match((await second.transformRequest("/src/Card.jsx"))?.code ?? "", /"data-figmog": "component:marker-second"/);
+    first.environments.client.moduleGraph.invalidateAll();
+    assert.match((await first.transformRequest("/src/Card.jsx"))?.code ?? "", /"data-figmog": "component:marker-first"/);
+  });
+
   test("equivalent map paths cannot mark the same export twice", async () => {
     const root = join(work, "duplicate-paths");
     await mkdir(join(root, "src"), { recursive: true });

@@ -83,12 +83,10 @@ async function markPlan(
 /** The Vite plugin: dev-only attributes and the local figmog bridge. */
 export function figmog(options: FigmogPluginOptions = {}): Plugin {
   const bin = figmogBinary(options.figmog);
-  let logger: Logger | null = null;
-  let plan = new Map<string, MarkSpec[]>();
   // Inline plugins can be shared by servers and survive server.restart().
-  // Each resolved configuration owns the token, allowlist, and relay it serves.
+  // Keep the marker and bridge state tied to each resolved configuration.
+  const markers = new WeakMap<ResolvedConfig, { plan: Map<string, MarkSpec[]>; warned: Set<string> }>();
   const bridges = new WeakMap<ResolvedConfig, BridgeConfig & { relay: FigmogRelay }>();
-  const warned = new Set<string>();
   // Vite's HTML transform receives no request. Carry the origin decision
   // through its async middleware so a foreign request never gets a token.
   const crossOriginRequest = new AsyncLocalStorage<boolean>();
@@ -99,9 +97,6 @@ export function figmog(options: FigmogPluginOptions = {}): Plugin {
     enforce: "pre",
 
     async configResolved(config: ResolvedConfig) {
-      logger = config.logger;
-      plan = new Map();
-      warned.clear();
       let settings: ProjectSettings;
       try {
         settings = await readSettings(bin, config.root);
@@ -111,7 +106,8 @@ export function figmog(options: FigmogPluginOptions = {}): Plugin {
       }
       if (options.attributes ?? settings.attributes) {
         try {
-          plan = await markPlan(bin, settings, config.logger);
+          const plan = await markPlan(bin, settings, config.logger);
+          markers.set(config, { plan, warned: new Set() });
         } catch (error) {
           config.logger.warn(`figmog: automatic attributes disabled: ${message(error)}`);
         }
@@ -162,7 +158,10 @@ export function figmog(options: FigmogPluginOptions = {}): Plugin {
     },
 
     transform(code, id) {
-      if (plan.size === 0 || id.startsWith("\0")) return null;
+      const config = this.environment.getTopLevelConfig();
+      const state = markers.get(config);
+      if (state === undefined || state.plan.size === 0 || id.startsWith("\0")) return null;
+      const { plan, warned } = state;
       const file = id.split("?")[0] ?? id;
       const specs = plan.get(canonical(file));
       if (specs === undefined) return null;
@@ -171,7 +170,7 @@ export function figmog(options: FigmogPluginOptions = {}): Plugin {
         const text = `figmog: not marking ${exportName} (${file}): ${reason}`;
         if (!warned.has(text)) {
           warned.add(text);
-          logger?.warn(text);
+          config.logger.warn(text);
         }
       }
       return outcome.code === null ? null : { code: outcome.code, map: null };
