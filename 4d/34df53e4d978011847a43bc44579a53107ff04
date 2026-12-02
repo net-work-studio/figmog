@@ -1,0 +1,21 @@
+src/assets.rs
+  s_76f6a487f08716::t_84e9232c9c1fd1 283-288,302-306,308-311,314-316,318-335,337,339,348-357,359
+  s_76f6a487f08716::t_0d561ecaa8ce8a 1057-1093
+  s_76f6a487f08716::t_f927235e63153b 1056
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4d34df53e4d978011847a43bc44579a53107ff04",
+  "prompts": {},
+  "sessions": {
+    "s_76f6a487f08716": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a236b4-3ce4-7602-bea1-0e77a7dd8c8d",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "az3ta <24527778+az3ta@users.noreply.github.com>"
+    }
+  }
+}
