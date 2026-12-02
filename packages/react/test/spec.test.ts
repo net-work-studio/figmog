@@ -3,7 +3,7 @@
 // where the design recorded it. The spec itself is viewport-independent JSON;
 // what the viewports test is its translation: the edge-case fixture's spec
 // (`tests/fixtures/spec/edge.spec.json`, kept current by `cargo test --test
-// spec`, so no cargo build is needed here) is turned into nested elements
+// it spec::`, so no cargo build is needed here) is turned into nested elements
 // twice — once with each node's `css` declarations inline, once with its
 // Tailwind class hint compiled by Tailwind v4 against the token export of the
 // same variables (`tests/fixtures/spec/tokens.css`) — and each element's box,

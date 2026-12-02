@@ -14,7 +14,7 @@
 //! `export.css` and `modes.css` are also consumed by `packages/react`'s
 //! browser test (Tailwind v4 compile + Chromium). To regenerate the golden
 //! files after an intended change: `FIGMOG_BLESS=1 cargo test --test
-//! tokens`.
+//! it tokens::`.
 
 use crate::common;
 

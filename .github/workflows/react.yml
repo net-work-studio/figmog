@@ -31,7 +31,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  # PRs share one group per branch so a new push cancels the old run. Each
+  # main push gets its own group (run_id): a shared group keeps only one
+  # pending run, so a burst of merges would silently drop the middle ones.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
