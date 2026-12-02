@@ -1,0 +1,19 @@
+tests/owner.rs
+  s_a33beb85f3aaae::t_332349720577f7 1890-1891,1979-1982
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "83293ce9f29a28e633b21274ac7dbc2176db9b5f",
+  "prompts": {},
+  "sessions": {
+    "s_a33beb85f3aaae": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2372d-d278-7c60-859b-a93efb96bf1e",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "az3ta <24527778+az3ta@users.noreply.github.com>"
+    }
+  }
+}
