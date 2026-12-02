@@ -1,0 +1,94 @@
+docs/SPEC.md
+  s_30dbe10397e4ca::t_10ef9bdffe24df 325-326,1157,1602,2816,3011,3019,3203,3205,3211
+tests/it/cli.rs
+  s_30dbe10397e4ca::t_cb89c121b80a47 1-232,234-782,784-891,893-926,928-1919,1921-2635
+  s_30dbe10397e4ca::t_c0eacfd170d7c5 233,892,927,1920
+  s_30dbe10397e4ca::t_10ef9bdffe24df 783
+tests/it/gitignore.rs
+  s_30dbe10397e4ca::t_cb89c121b80a47 1-318
+packages/react/test/tokens.test.ts
+  s_30dbe10397e4ca::t_10ef9bdffe24df 6
+.github/workflows/ci.yml
+  s_30dbe10397e4ca::t_90c536f9b0dd5d 3-4,11-17,34-40,44,48-51,57,60-62,64-69,72,74-75,78
+  s_30dbe10397e4ca::t_fee33d1ce780a3 5-6,10,19-26
+tests/it/init.rs
+  s_30dbe10397e4ca::t_cb89c121b80a47 1-877
+Cargo.toml
+  s_30dbe10397e4ca::t_baa6da10e47ccb 54-61
+.github/workflows/release.yml
+  s_30dbe10397e4ca::t_a16da44b136f04 75-76,83-84
+  s_30dbe10397e4ca::t_e0a4f033f76aab 22-23,50-54,57,59,61,69-71,73,78,81,85-89,93-94,99-100
+  s_30dbe10397e4ca::t_030001baa5e2e4 55-56,58
+tests/it/sync.rs
+  s_30dbe10397e4ca::t_b3ae88d327a38f 1-534
+packages/react/README.md
+  s_30dbe10397e4ca::t_10ef9bdffe24df 176
+examples/slice/app/test/icons.test.mjs
+  s_30dbe10397e4ca::t_10ef9bdffe24df 4
+tests/it/permissions.rs
+  s_30dbe10397e4ca::t_b3ae88d327a38f 1-327
+src/upstream.rs
+  s_30dbe10397e4ca::t_10ef9bdffe24df 14,349
+tests/it/common.rs
+  s_30dbe10397e4ca::t_10ef9bdffe24df 1-410
+tests/it/enterprise_vars.rs
+  s_30dbe10397e4ca::t_cb89c121b80a47 1-23,25-260
+  s_30dbe10397e4ca::t_c0eacfd170d7c5 24
+tests/it/map.rs
+  s_30dbe10397e4ca::t_cb89c121b80a47 1-272
+tests/it/spec.rs
+  s_30dbe10397e4ca::t_10ef9bdffe24df 13
+  s_30dbe10397e4ca::t_b3ae88d327a38f 1-12,14-866
+tests/it/owner.rs
+  s_30dbe10397e4ca::t_cb89c121b80a47 1-2109
+.github/workflows/react.yml
+  s_30dbe10397e4ca::t_fd02d413ea08d5 1-10,12-19,28-99
+  s_30dbe10397e4ca::t_dad9560efdfd9b 11,20-27
+tests/it/auth.rs
+  s_30dbe10397e4ca::t_cb89c121b80a47 1-100
+tests/it/main.rs
+  s_30dbe10397e4ca::t_b3ae88d327a38f 1-32
+tests/it/assets.rs
+  s_30dbe10397e4ca::t_10ef9bdffe24df 17
+  s_30dbe10397e4ca::t_cb89c121b80a47 1-16,18-815
+tests/it/compact.rs
+  s_30dbe10397e4ca::t_cb89c121b80a47 1-100,102-196
+  s_30dbe10397e4ca::t_10ef9bdffe24df 101
+tests/it/project.rs
+  s_30dbe10397e4ca::t_b3ae88d327a38f 1-248
+tests/it/project_feedback.rs
+  s_30dbe10397e4ca::t_b3ae88d327a38f 1-273
+tests/it/deep.rs
+  s_30dbe10397e4ca::t_cb89c121b80a47 1-596
+AGENTS.md
+  s_30dbe10397e4ca::t_10ef9bdffe24df 72
+tests/it/vars.rs
+  s_30dbe10397e4ca::t_c0eacfd170d7c5 7,157,201,259,300,407,443,517,551
+  s_30dbe10397e4ca::t_b3ae88d327a38f 1-6,8-156,158-200,202-258,260-299,301-406,408-442,444-516,518-550,552-612
+tests/it/flatten.rs
+  s_30dbe10397e4ca::t_cb89c121b80a47 1-485
+tests/it/tokens.rs
+  s_30dbe10397e4ca::t_b3ae88d327a38f 1-1115
+tests/it/serve.rs
+  s_30dbe10397e4ca::t_b3ae88d327a38f 1-3150,3152-3706,3708-3875,3877-4114,4116-4130
+  s_30dbe10397e4ca::t_c0eacfd170d7c5 3151,3707,3876,4115
+README.md
+  s_30dbe10397e4ca::t_10ef9bdffe24df 532
+  s_30dbe10397e4ca::t_030001baa5e2e4 577-578,581-584,587,590-597
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "331b125bbfadbdfcd6a58204ff703ee34d39ee0d",
+  "prompts": {},
+  "sessions": {
+    "s_30dbe10397e4ca": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2dc2472c-7d0f-49ad-9711-99c1756cefa0",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "az3ta <24527778+az3ta@users.noreply.github.com>"
+    }
+  }
+}
