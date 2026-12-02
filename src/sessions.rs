@@ -6,7 +6,9 @@
 //! cannot acknowledge a fetch that preceded it.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::fs::File;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -42,12 +44,36 @@ pub(crate) const MAX_QUEUED_IMAGES: usize = 128;
 /// died mid-request — is the deliverer's to report.
 pub(crate) type ImageReply = Box<dyn FnOnce(Result<Vec<crate::images::ImageItem>, String>) + Send>;
 
+pub(crate) enum ImageDelivery {
+    Collect(ImageReply),
+    Spool {
+        revision: Box<crate::model::FileMeta>,
+        cancelled: Arc<AtomicBool>,
+        reply: Box<dyn FnOnce(Result<File, String>) + Send>,
+    },
+}
+
+impl ImageDelivery {
+    fn fail(self, error: String) {
+        match self {
+            Self::Collect(reply) => reply(Err(error)),
+            Self::Spool { reply, .. } => reply(Err(error)),
+        }
+    }
+}
+
+enum ImagePayload {
+    Items(Vec<crate::images::ImageItem>),
+    Spool(File),
+}
+
 /// One accepted image request, waiting for (or running on) the worker.
 struct ImageJob {
     ids: Vec<String>,
     format: String,
     scale: Option<f64>,
-    reply: ImageReply,
+    selection: crate::images::Selection,
+    delivery: ImageDelivery,
 }
 
 enum Command {
@@ -403,13 +429,14 @@ impl FilesRead {
 /// Answer one local read tool from a published view.
 pub(crate) fn read_tool(
     view: &SessionView,
+    file_key: Option<&str>,
     name: &str,
     args: &Value,
 ) -> Result<ToolOutput, String> {
     // Only status reads the node count; don't count for anything else.
     let node_count = (name == "figmog_status").then(|| view.node_count());
     view.with_dependent(|_, readers| {
-        dispatch::dispatch_read_tool(name, args, "", readers, node_count)
+        dispatch::dispatch_read_tool(name, args, "", readers, file_key, node_count)
             .ok_or_else(|| format!("unknown tool: {name}"))?
             .map(ToolOutput::Json)
     })
@@ -429,7 +456,7 @@ fn status_value(
     lifecycle: Value,
     view: Option<&SessionView>,
 ) -> Result<Value, String> {
-    let status_json = |view| match read_tool(view, "figmog_status", &json!({}))? {
+    let status_json = |view| match read_tool(view, None, "figmog_status", &json!({}))? {
         ToolOutput::Json(value) => Ok::<_, String>(value),
         ToolOutput::Raw(_) | ToolOutput::Deferred(_) => {
             unreachable!("local read tools return JSON")
@@ -556,7 +583,7 @@ impl FileSession {
 
     pub(crate) fn dispatch(&self, name: &str, args: &Value) -> Result<ToolOutput, String> {
         self.check_readable(name)?;
-        read_tool(&self.view, name, args)
+        read_tool(&self.view, Some(&self.key), name, args)
     }
 
     fn variable_snapshot(&self) -> Value {
@@ -832,7 +859,7 @@ impl FileSession {
             // busy answer a new one would, instead of waiting behind it.
             // A (short) metadata poll keeps them queued.
             for job in std::mem::take(&mut self.image_queue) {
-                (job.reply)(Err(self.busy_message()));
+                job.delivery.fail(self.busy_message());
             }
         } else if !self.busy
             && self.reset.is_none()
@@ -1042,9 +1069,8 @@ impl FileSession {
     /// instead of running it. A running one still finishes.
     fn abandon_queued_images(&mut self) {
         for job in std::mem::take(&mut self.image_queue) {
-            (job.reply)(Err(
-                "figmog serve is shutting down; retry figmog_images".into()
-            ));
+            job.delivery
+                .fail("figmog serve is shutting down; retry figmog_images".into());
         }
     }
 
@@ -1070,7 +1096,19 @@ impl FileSession {
         ids: &[String],
         format: &str,
         scale: Option<f64>,
+        selection: crate::images::Selection,
         reply: ImageReply,
+    ) -> Result<(), String> {
+        self.deliver_images(ids, format, scale, selection, ImageDelivery::Collect(reply))
+    }
+
+    pub(crate) fn deliver_images(
+        &mut self,
+        ids: &[String],
+        format: &str,
+        scale: Option<f64>,
+        selection: crate::images::Selection,
+        delivery: ImageDelivery,
     ) -> Result<(), String> {
         if !self.mirrored {
             return Err(format!(
@@ -1094,7 +1132,8 @@ impl FileSession {
             ids: ids.to_vec(),
             format: format.to_string(),
             scale,
-            reply,
+            selection,
+            delivery,
         };
         if self.busy {
             self.image_queue.push_back(job);
@@ -1110,7 +1149,7 @@ impl FileSession {
                 self.busy = true;
                 self.imaging = true;
             }
-            Err(Command::Images(job)) => (job.reply)(Err(WORKER_GONE.to_string())),
+            Err(Command::Images(job)) => job.delivery.fail(WORKER_GONE.to_string()),
             Err(_) => unreachable!("send hands back the command it was given"),
         }
     }
@@ -1327,42 +1366,104 @@ fn open_session_inner(
                     ids,
                     format,
                     scale,
-                    reply,
+                    selection,
+                    delivery,
                 }) => {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let node_ids = crate::images::normalize_ids(&ids);
+                        use crate::images::{self, Selection};
+                        let (render_ids, fill_ids): (&[String], &[String]) = match selection {
+                            Selection::Both => (&node_ids, &node_ids),
+                            Selection::Renders => (&node_ids, &[]),
+                            Selection::Fills => (&[], &node_ids),
+                        };
+                        let api = api.as_deref().map(|a| a as &dyn FigmaApi);
+                        let file = network_key.as_deref();
+                        let download = &crate::api::download_bytes;
+                        let scale_milli = images::scale_milli(scale);
+                        if let ImageDelivery::Spool {
+                            revision,
+                            cancelled,
+                            ..
+                        } = &delivery
+                        {
+                            let check_client = || {
+                                if cancelled.load(Ordering::Relaxed) {
+                                    Err("asset transfer's socket closed".to_string())
+                                } else {
+                                    Ok(())
+                                }
+                            };
+                            let spool_error = |error| format!("preparing asset transfer: {error}");
+                            check_client()?;
+                            let mut spool = crate::serve::asset_stream::Spool::create(&path)
+                                .map_err(spool_error)?;
+                            let emit = &mut |item| {
+                                check_client()?;
+                                spool.append(item).map_err(spool_error)
+                            };
+                            let misses = st.rtx(
+                                |(_, ((nodes, ..), _, _, _, _, _, meta, _, _, images, pins, _))| {
+                                    crate::assets::require_export_revision(
+                                        meta.get(&0).as_ref(),
+                                        revision,
+                                    )?;
+                                    images::scan_with(
+                                        &nodes,
+                                        &meta,
+                                        &images,
+                                        &pins,
+                                        render_ids,
+                                        fill_ids,
+                                        &format,
+                                        scale_milli,
+                                        emit,
+                                    )
+                                },
+                            )?;
+                            check_client()?;
+                            images::resolve_with(
+                                &mut st, misses, api, download, file, &format, scale, emit,
+                            )?;
+                            return spool.finish().map(ImagePayload::Spool).map_err(spool_error);
+                        }
                         let scanned = st.rtx(
                             |(_, ((nodes, ..), _, _, _, _, _, meta, _, _, images, pins, _))| {
-                                crate::images::scan(
+                                images::scan_split(
                                     &nodes,
                                     &meta,
                                     &images,
                                     &pins,
-                                    &node_ids,
+                                    render_ids,
+                                    fill_ids,
                                     &format,
-                                    crate::images::scale_milli(scale),
+                                    scale_milli,
                                 )
                             },
                         );
-                        crate::images::resolve(
-                            &mut st,
-                            scanned,
-                            api.as_deref().map(|a| a as &dyn FigmaApi),
-                            &crate::api::download_bytes,
-                            network_key.as_deref(),
-                            &node_ids,
-                            &format,
-                            scale,
-                        )
+                        Ok(ImagePayload::Items(images::resolve(
+                            &mut st, scanned, api, download, file, render_ids, &format, scale,
+                        )))
                     }))
-                    .map_err(|_| {
-                        "image worker panicked; retry figmog_images and inspect server stderr"
-                            .to_string()
+                    .unwrap_or_else(|_| {
+                        Err(
+                            "image worker panicked; retry figmog_images and inspect server stderr"
+                                .into(),
+                        )
                     });
                     // Free the worker before answering, so a follow-up
                     // request is never refused by a stale busy flag.
                     let stop = done.send(Completion::Images).is_err();
-                    reply(result);
+                    match (delivery, result) {
+                        (delivery, Err(error)) => delivery.fail(error),
+                        (ImageDelivery::Collect(reply), Ok(ImagePayload::Items(items))) => {
+                            reply(Ok(items))
+                        }
+                        (ImageDelivery::Spool { reply, .. }, Ok(ImagePayload::Spool(file))) => {
+                            reply(Ok(file))
+                        }
+                        _ => unreachable!("image worker prepared the requested delivery"),
+                    }
                     if stop {
                         break;
                     }

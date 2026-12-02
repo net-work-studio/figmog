@@ -89,6 +89,14 @@ const NO_FILE_KEY_MSG: &str = "image is not cached for this request and file ver
 /// byte length directly, which happens to equal the raw byte count.
 pub const CONTENT_SIZE_CAP: usize = 1_048_576;
 
+/// Which image sources a request needs from each node.
+#[derive(Clone, Copy)]
+pub(crate) enum Selection {
+    Both,
+    Renders,
+    Fills,
+}
+
 /// Deterministic hex key for one cached image row: FNV-1a 64 (same
 /// constants and separator discipline as `cache::cache_key`'s own doc
 /// comment, extended from two fields to four) over `kind`+NUL+`subject`+
@@ -190,11 +198,16 @@ impl ImageItem {
 /// raw `fills` reference. Produced by [`scan`], consumed by [`resolve`] —
 /// see this module's doc comment for why they're split at all.
 pub struct Scanned {
-    version: String,
+    misses: CacheMisses,
     render_hits: BTreeMap<String, ImageItem>,
-    unverified_renders: BTreeSet<String>,
-    fill_refs: BTreeSet<String>,
     fill_hits: BTreeMap<String, ImageItem>,
+}
+
+pub(crate) struct CacheMisses {
+    version: String,
+    renders: Vec<String>,
+    unverified_renders: BTreeSet<String>,
+    fills: Vec<String>,
 }
 
 /// Whether a row fetched by its key hash actually belongs to the
@@ -239,11 +252,83 @@ pub fn scan<R: Readable>(
     format: &str,
     scale_milli: u32,
 ) -> Scanned {
+    scan_split(
+        nodes,
+        meta,
+        images,
+        pins,
+        node_ids,
+        node_ids,
+        format,
+        scale_milli,
+    )
+}
+
+/// [`scan`] with the renders and the fill scan asked for separately
+/// (NWS-2952): `render_ids` are rendered, `fill_ids`' own `fills` are
+/// scanned for imageRefs. `figmog assets export` renders its icons
+/// without fetching their fills, and fetches image fills without
+/// rendering the nodes that hold them; pass the same `render_ids` to
+/// [`resolve`].
+#[allow(clippy::too_many_arguments)]
+pub fn scan_split<R: Readable>(
+    nodes: &TableReader<'_, R, String, NodeRec>,
+    meta: &TableReader<'_, R, u8, FileMeta>,
+    images: &TableReader<'_, R, String, ImageBlobRec>,
+    pins: &TableReader<'_, R, String, ImagePinRec>,
+    render_ids: &[String],
+    fill_ids: &[String],
+    format: &str,
+    scale_milli: u32,
+) -> Scanned {
+    let mut render_hits = BTreeMap::new();
+    let mut fill_hits = BTreeMap::new();
+    let misses = scan_with(
+        nodes,
+        meta,
+        images,
+        pins,
+        render_ids,
+        fill_ids,
+        format,
+        scale_milli,
+        &mut |item| {
+            let hits = if item.kind == RENDER {
+                &mut render_hits
+            } else {
+                &mut fill_hits
+            };
+            hits.insert(item.subject.clone(), item);
+            Ok(())
+        },
+    )
+    .expect("collecting cache hits cannot fail");
+    Scanned {
+        misses,
+        render_hits,
+        fill_hits,
+    }
+}
+
+/// Visit hits one at a time, retaining only the metadata needed to fetch
+/// misses. The owner uses this path to stream a batch without holding its bytes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_with<R: Readable>(
+    nodes: &TableReader<'_, R, String, NodeRec>,
+    meta: &TableReader<'_, R, u8, FileMeta>,
+    images: &TableReader<'_, R, String, ImageBlobRec>,
+    pins: &TableReader<'_, R, String, ImagePinRec>,
+    render_ids: &[String],
+    fill_ids: &[String],
+    format: &str,
+    scale_milli: u32,
+    emit: &mut dyn FnMut(ImageItem) -> Result<(), String>,
+) -> Result<CacheMisses, String> {
     let version = meta.get(&0).map(|m| m.version.clone()).unwrap_or_default();
 
-    let mut render_hits: BTreeMap<String, ImageItem> = BTreeMap::new();
+    let mut renders = Vec::new();
     let mut unverified_renders = BTreeSet::new();
-    for id in node_ids {
+    for id in render_ids {
         let key = image_key(RENDER, id, format, scale_milli);
         if let Some(rec) = images.get(&key)
             && rec.file_version == version
@@ -253,24 +338,24 @@ pub fn scan<R: Readable>(
                 pin.generation == RENDER_PIN_GENERATION && pin.file_version == rec.file_version
             }) {
                 unverified_renders.insert(id.clone());
+                renders.push(id.clone());
                 continue;
             }
-            render_hits.insert(
-                id.clone(),
-                ImageItem {
-                    subject: id.clone(),
-                    kind: RENDER,
-                    format: format.to_string(),
-                    bytes: rec.bytes.clone(),
-                    cached: true,
-                    error: None,
-                },
-            );
+            emit(ImageItem {
+                subject: id.clone(),
+                kind: RENDER,
+                format: format.to_string(),
+                bytes: rec.bytes,
+                cached: true,
+                error: None,
+            })?;
+        } else {
+            renders.push(id.clone());
         }
     }
 
     let mut fill_refs: BTreeSet<String> = BTreeSet::new();
-    for id in node_ids {
+    for id in fill_ids {
         if let Some(n) = nodes.get(id)
             && let Ok(raw) = crate::deep_json::from_str(&n.raw)
         {
@@ -278,34 +363,32 @@ pub fn scan<R: Readable>(
         }
     }
 
-    let mut fill_hits: BTreeMap<String, ImageItem> = BTreeMap::new();
-    for r in &fill_refs {
-        let key = image_key(FILL, r, "", 1000);
+    let mut fills = Vec::new();
+    for r in fill_refs {
+        let key = image_key(FILL, &r, "", 1000);
         if let Some(rec) = images.get(&key)
             && rec.file_version == version
-            && matches_identity(&rec, FILL, r, "", 1000)
+            && matches_identity(&rec, FILL, &r, "", 1000)
         {
-            fill_hits.insert(
-                r.clone(),
-                ImageItem {
-                    subject: r.clone(),
-                    kind: FILL,
-                    format: rec.format.clone(),
-                    bytes: rec.bytes.clone(),
-                    cached: true,
-                    error: None,
-                },
-            );
+            emit(ImageItem {
+                subject: r,
+                kind: FILL,
+                format: rec.format.clone(),
+                bytes: rec.bytes,
+                cached: true,
+                error: None,
+            })?;
+        } else {
+            fills.push(r);
         }
     }
 
-    Scanned {
+    Ok(CacheMisses {
         version,
-        render_hits,
+        renders,
         unverified_renders,
-        fill_refs,
-        fill_hits,
-    }
+        fills,
+    })
 }
 
 /// Network + cache-write half of image fetching: fetch every render/fill
@@ -330,12 +413,55 @@ pub fn resolve<P: Push<Keyed<Id, Rec>>>(
     scale: Option<f64>,
 ) -> Vec<ImageItem> {
     let Scanned {
-        version,
+        misses,
         mut render_hits,
-        unverified_renders,
-        fill_refs,
         mut fill_hits,
     } = scanned;
+    resolve_with(
+        st,
+        misses,
+        api,
+        download,
+        file_key,
+        format,
+        scale,
+        &mut |item| {
+            let hits = if item.kind == RENDER {
+                &mut render_hits
+            } else {
+                &mut fill_hits
+            };
+            hits.insert(item.subject.clone(), item);
+            Ok(())
+        },
+    )
+    .expect("collecting resolved images cannot fail");
+    node_ids
+        .iter()
+        .filter_map(|id| render_hits.remove(id))
+        .chain(fill_hits.into_values())
+        .collect()
+}
+
+/// Fetch and cache the outstanding assets using one Figma request per kind,
+/// delivering each item's result before fetching the next one.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_with<P: Push<Keyed<Id, Rec>>>(
+    st: &mut KeyedStream<Id, Rec, P>,
+    misses: CacheMisses,
+    api: Option<&dyn FigmaApi>,
+    download: &dyn Fn(&str) -> Result<Vec<u8>, ApiError>,
+    file_key: Option<&str>,
+    format: &str,
+    scale: Option<f64>,
+    emit: &mut dyn FnMut(ImageItem) -> Result<(), String>,
+) -> Result<(), String> {
+    let CacheMisses {
+        version,
+        renders: render_misses,
+        unverified_renders,
+        fills: fill_misses,
+    } = misses;
     let scale_m = scale_milli(scale);
     let unavailable_reason = if file_key.is_none() {
         NO_FILE_KEY_MSG
@@ -347,11 +473,6 @@ pub fn resolve<P: Push<Keyed<Id, Rec>>>(
     // `scan` — the same value stored as each fetched row's `file_version`.
     let pinned_version = (!version.is_empty()).then_some(version.as_str());
 
-    let render_misses: Vec<String> = node_ids
-        .iter()
-        .filter(|id| !render_hits.contains_key(*id))
-        .cloned()
-        .collect();
     if !render_misses.is_empty() {
         match api {
             None => {
@@ -369,10 +490,7 @@ pub fn resolve<P: Push<Keyed<Id, Rec>>>(
                     } else {
                         unavailable_reason.to_string()
                     };
-                    render_hits.insert(
-                        id.clone(),
-                        error_item(RENDER, id, format.to_string(), message),
-                    );
+                    emit(error_item(RENDER, id, format.to_string(), message))?;
                 }
             }
             Some((api, key)) => {
@@ -416,7 +534,7 @@ pub fn resolve<P: Push<Keyed<Id, Rec>>>(
                                     }
                                 },
                             };
-                            render_hits.insert(id.clone(), item);
+                            emit(item)?;
                         }
                     }
                     Err(e) => {
@@ -441,10 +559,7 @@ pub fn resolve<P: Push<Keyed<Id, Rec>>>(
                             None => e.to_string(),
                         };
                         for id in &render_misses {
-                            render_hits.insert(
-                                id.clone(),
-                                error_item(RENDER, id, format.to_string(), msg.clone()),
-                            );
+                            emit(error_item(RENDER, id, format.to_string(), msg.clone()))?;
                         }
                     }
                 }
@@ -452,19 +567,16 @@ pub fn resolve<P: Push<Keyed<Id, Rec>>>(
         }
     }
 
-    let fill_misses: Vec<String> = fill_refs
-        .iter()
-        .filter(|r| !fill_hits.contains_key(*r))
-        .cloned()
-        .collect();
     if !fill_misses.is_empty() {
         match api {
             None => {
                 for r in &fill_misses {
-                    fill_hits.insert(
-                        r.clone(),
-                        error_item(FILL, r, String::new(), unavailable_reason.to_string()),
-                    );
+                    emit(error_item(
+                        FILL,
+                        r,
+                        String::new(),
+                        unavailable_reason.to_string(),
+                    ))?;
                 }
             }
             Some((api, key)) => match api.file_image_fills(key) {
@@ -505,32 +617,20 @@ pub fn resolve<P: Push<Keyed<Id, Rec>>>(
                                 Err(e) => error_item(FILL, r, String::new(), e.to_string()),
                             },
                         };
-                        fill_hits.insert(r.clone(), item);
+                        emit(item)?;
                     }
                 }
                 Err(e) => {
                     let msg = e.to_string();
                     for r in &fill_misses {
-                        fill_hits
-                            .insert(r.clone(), error_item(FILL, r, String::new(), msg.clone()));
+                        emit(error_item(FILL, r, String::new(), msg.clone()))?;
                     }
                 }
             },
         }
     }
 
-    let mut out = Vec::with_capacity(node_ids.len() + fill_refs.len());
-    for id in node_ids {
-        if let Some(item) = render_hits.remove(id) {
-            out.push(item);
-        }
-    }
-    for r in &fill_refs {
-        if let Some(item) = fill_hits.remove(r) {
-            out.push(item);
-        }
-    }
-    out
+    Ok(())
 }
 
 fn error_item(kind: &'static str, subject: &str, format: String, error: String) -> ImageItem {

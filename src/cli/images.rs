@@ -45,8 +45,9 @@ pub(super) fn cmd_images(
     let out_dir = out.unwrap_or_else(|| PathBuf::from("figmog-images"));
 
     let fetched = if let Some(root) = socket_root
-        && let Some(result) = socket::try_images_call(
+        && let Some(result) = socket::try_call(
             root,
+            "figmog_images",
             json!({"ids": ids, "format": format, "scale": scale, "file": db.key}),
         ) {
         from_socket_result(result?)?
@@ -107,9 +108,9 @@ pub(super) fn cmd_images(
 /// from a socket-routed tool response's own manifest text block); `data`
 /// is the bytes to write to disk when this invocation actually has them.
 #[derive(Debug)]
-struct Fetched {
-    entry: Value,
-    data: Option<Vec<u8>>,
+pub(super) struct Fetched {
+    pub(super) entry: Value,
+    pub(super) data: Option<Vec<u8>>,
 }
 
 fn fetch_direct(
@@ -164,8 +165,7 @@ fn fetch_direct(
 
 /// Decode a socket-routed `figmog_images` tool result (the raw MCP
 /// `{"content": [...], "isError": ...}` object — see
-/// `socket::try_images_call`'s own doc comment for why this bypasses the
-/// generic `interpret_call_response`) back into [`Fetched`] rows: the
+/// `socket::try_call` for how this tool retains its MCP envelope) back into [`Fetched`] rows: the
 /// manifest lives in `content[0]`'s text (always present, always first —
 /// `images::to_mcp_content`'s own ordering contract), and every
 /// `image`/oversized-`text` block after it carries the same `id`/`ref` tag

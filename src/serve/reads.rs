@@ -47,10 +47,16 @@ pub(crate) enum ReadTask {
     /// the file-disagreement note on a failed call (spec §2b).
     Tool {
         lease: ReadLease,
+        file_key: String,
         name: String,
         args: OwnedValue,
         explicit_key: Option<String>,
         url_key: Option<String>,
+    },
+    AssetInventory {
+        lease: ReadLease,
+        icons: Vec<String>,
+        images: Vec<String>,
     },
     Status {
         read: StatusRead,
@@ -65,13 +71,26 @@ impl ReadTask {
         match self {
             ReadTask::Tool {
                 lease,
+                file_key,
                 name,
                 args,
                 explicit_key,
                 url_key,
-            } => sessions::read_tool(lease.view(), &name, &args).map_err(|msg| {
+            } => sessions::read_tool(lease.view(), Some(&file_key), &name, &args).map_err(|msg| {
                 super::file_mismatch_note(msg, explicit_key.as_deref(), url_key.as_deref())
             }),
+            ReadTask::AssetInventory {
+                lease,
+                icons,
+                images,
+            } => {
+                let inventory = lease.view().with_dependent(|_, readers| {
+                    crate::assets::ExportInventory::read(readers, &icons, &images)
+                })?;
+                serde_json::to_value(inventory)
+                    .map(ToolOutput::Json)
+                    .map_err(|error| error.to_string())
+            }
             ReadTask::Status { read, upstream } => {
                 let mut status = read.run()?;
                 status["upstream"] = json!(upstream);
@@ -85,6 +104,7 @@ impl ReadTask {
     fn name(&self) -> &str {
         match self {
             ReadTask::Tool { name, .. } => name,
+            ReadTask::AssetInventory { .. } => super::ASSET_INVENTORY,
             ReadTask::Status { .. } => "figmog_status",
             ReadTask::Files(_) => "figmog_files",
         }

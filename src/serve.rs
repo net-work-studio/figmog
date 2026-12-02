@@ -61,6 +61,7 @@ use crate::mcp::{self, PendingCall, Reply, ToolErrorMode, ToolOutput};
 use crate::proxy;
 use crate::sessions::{self, SessionManager, StoreRoot};
 
+pub(crate) mod asset_stream;
 mod background;
 mod desktop;
 mod output;
@@ -722,6 +723,8 @@ enum Answer {
     /// A complete newline-terminated response frame, framed and
     /// serialized off the loop by a read worker.
     Frame(String),
+    /// An asset transfer staged independently of the socket writer.
+    Asset(std::fs::File),
 }
 
 /// A deferred tool call's result, sent to the main loop's completion
@@ -762,6 +765,14 @@ impl DeferredReply {
 
     fn send_frame(mut self, frame: String) {
         self.answer(Answer::Frame(frame), false);
+    }
+
+    fn send_asset(mut self, result: Result<std::fs::File, String>) {
+        let answer = match result {
+            Ok(spool) => Answer::Asset(spool),
+            Err(error) => Answer::Output(Err(error)),
+        };
+        self.answer(answer, false);
     }
 }
 
@@ -967,7 +978,27 @@ fn frame(response: &Value) -> String {
     frame
 }
 
-/// The response frame for a deferred call's answer.
+/// Queue a deferred response, including any asset spool it owns.
+fn deliver_answer(
+    to: ReplyTo,
+    answer: Answer,
+    call: PendingCall,
+    registry: &ConnRegistry,
+    stdio: &StdioWriter,
+) -> bool {
+    match (to, answer) {
+        (ReplyTo::Socket(conn_id), Answer::Asset(spool)) => {
+            let end = answer_frame(
+                Answer::Output(Ok(ToolOutput::Json(serde_json::json!({"streamed": true})))),
+                call,
+            );
+            registry.send_asset(conn_id, spool, end);
+            true
+        }
+        (to, answer) => deliver(to, answer_frame(answer, call), registry, stdio),
+    }
+}
+
 fn answer_frame(answer: Answer, call: PendingCall) -> String {
     match answer {
         Answer::Frame(frame) => frame,
@@ -975,6 +1006,9 @@ fn answer_frame(answer: Answer, call: PendingCall) -> String {
             protocol_error_frame(&call, -32002, &error)
         }
         Answer::Output(output) => frame(&crate::deep_json::OwnedValue(call.finish(output))),
+        Answer::Asset(_) => frame(&crate::deep_json::OwnedValue(call.finish(Err(
+            "asset transfers require a direct socket connection".into(),
+        )))),
     }
 }
 
@@ -1068,13 +1102,13 @@ fn drain_on_exit(
             continue;
         };
         // No poll expedite: the server is exiting.
-        let frame = match done.answer {
+        let answer = match done.answer {
             Answer::Output(Err(error)) if error == sessions::WRITE_NOT_STARTED => {
-                not_accepted_frame(&call, &error)
+                Answer::Frame(not_accepted_frame(&call, &error))
             }
-            answer => answer_frame(answer, call),
+            answer => answer,
         };
-        if !deliver(to, frame, registry, stdio) {
+        if !deliver_answer(to, answer, call, registry, stdio) {
             return;
         }
     }
@@ -1302,7 +1336,7 @@ fn request_loop(
                 continue;
             };
             let answer = apply_done(manager, no_watch, interval_dur, &mut watch.next_round, done);
-            if !deliver(to, answer_frame(answer, call), registry, stdio) {
+            if !deliver_answer(to, answer, call, registry, stdio) {
                 return LoopExit::StdoutGone;
             }
         }
@@ -1393,7 +1427,8 @@ fn request_loop(
             mode
         };
 
-        let over_limit = pending.count(to) >= MAX_PENDING_PER_REQUESTER;
+        let pending_count = pending.count(to);
+        let over_limit = pending_count >= MAX_PENDING_PER_REQUESTER;
         offload.staged = None;
         offload.op_notice = None;
         let upstream_status = offload
@@ -1408,6 +1443,12 @@ fn request_loop(
                     return Err(format!(
                         "too many pending requests on this connection (limit {MAX_PENDING_PER_REQUESTER}); wait for responses before sending more"
                     ));
+                }
+                if name == ASSET_STREAM
+                    && let ReplyTo::Socket(id) = to
+                    && (pending_count != 0 || registry.has_asset_stream(id))
+                {
+                    return Err("asset transfers require an idle socket connection".into());
                 }
                 handle_tool_call(
                     manager,
@@ -1545,7 +1586,7 @@ impl<F: FnMut(&str, &Value) -> Result<ToolOutput, String>> mcp::ToolHandler for 
     }
 
     fn accepts_hidden(&self, name: &str) -> bool {
-        self.socket && writes::is_internal(name)
+        self.socket && (writes::is_internal(name) || matches!(name, ASSET_INVENTORY | ASSET_STREAM))
     }
 }
 
@@ -1816,6 +1857,30 @@ fn file_mismatch_note(msg: String, explicit_key: Option<&str>, url_key: Option<&
     }
 }
 
+/// Read the asset inventory from a single published view on the local socket.
+pub(crate) const ASSET_INVENTORY: &str = "figmog_internal_asset_inventory";
+/// Full asset payloads and one kind of image, for `assets export` on the
+/// local control socket. The MCP preview tool remains separately capped.
+pub(crate) const ASSET_STREAM: &str = "figmog_internal_asset_stream";
+struct ImageArgs {
+    ids: Vec<String>,
+    format: String,
+    scale: Option<f64>,
+    renders: bool,
+}
+
+impl ImageArgs {
+    /// Shared by the owner and relay before either resolves a file.
+    fn parse(args: &Value) -> Result<Self, String> {
+        Ok(Self {
+            ids: dispatch::require_str_array(args, "ids")?,
+            format: dispatch::arg_str(args, "format")?.unwrap_or_else(|| "png".into()),
+            scale: dispatch::arg_f64(args, "scale")?,
+            renders: dispatch::arg_bool_opt(args, "renders")?.unwrap_or(true),
+        })
+    }
+}
+
 /// Route one `tools/call`. `figmog_files`/`figmog_open` aren't per-file
 /// and are handled first; every other local tool's optional `file`
 /// argument is extracted (and stripped before tool-specific arg parsing)
@@ -1855,6 +1920,24 @@ fn handle_tool_call(
         // shared dispatcher against the selected published view below.
         dispatch::ReadCommand::from_tool_args(name, args)?;
     }
+    let asset_images = name == ASSET_STREAM;
+    let image_args = (name == "figmog_images" || asset_images)
+        .then(|| ImageArgs::parse(args))
+        .transpose()?;
+    let revision = asset_images
+        .then(|| {
+            serde::Deserialize::deserialize(&args["revision"])
+                .map_err(|error| format!("asset stream needs its inventory revision: {error}"))
+        })
+        .transpose()?;
+    let asset_roots = (name == ASSET_INVENTORY)
+        .then(|| {
+            Ok::<_, String>((
+                dispatch::arg_str_array(args, "icons")?.unwrap_or_default(),
+                dispatch::arg_str_array(args, "images")?.unwrap_or_default(),
+            ))
+        })
+        .transpose()?;
     if name == "figmog_files" {
         let read = manager.files_read();
         return offload.defer_read(cancel, ReadTask::Files(read));
@@ -1982,22 +2065,50 @@ fn handle_tool_call(
         {
             session.request_pull(false, interval);
         }
-        if name == "figmog_images" {
+        if let Some((icons, images)) = asset_roots {
+            let lease = session.lease_for(name)?;
+            return offload.defer_read(
+                cancel,
+                ReadTask::AssetInventory {
+                    lease,
+                    icons,
+                    images,
+                },
+            );
+        }
+        if let Some(images) = image_args {
             // Failed first mirrors share the data-read retry path above.
             // Once ready, the file's worker scans, fetches and caches;
             // the response is delivered when it finishes.
-            let ids = dispatch::require_str_array(args, "ids")?;
-            let format = dispatch::arg_str(args, "format")?;
-            let format = format.as_deref().unwrap_or("png");
-            let scale = dispatch::arg_f64(args, "scale")?;
             let (token, reply) = offload.reply();
+            use crate::images::{self, Selection};
+            let selection = match (images.renders, asset_images) {
+                (false, _) => Selection::Fills,
+                (true, true) => Selection::Renders,
+                (true, false) => Selection::Both,
+            };
+            if let Some(revision) = revision {
+                session.deliver_images(
+                    &images.ids,
+                    &images.format,
+                    images.scale,
+                    selection,
+                    sessions::ImageDelivery::Spool {
+                        revision: Box::new(revision),
+                        cancelled: cancel.clone(),
+                        reply: Box::new(move |result| reply.send_asset(result)),
+                    },
+                )?;
+                return Ok(ToolOutput::Deferred(token));
+            }
             session.images(
-                &ids,
-                format,
-                scale,
+                &images.ids,
+                &images.format,
+                images.scale,
+                selection,
                 Box::new(move |result| {
                     let output =
-                        result.map(|items| ToolOutput::Raw(crate::images::to_mcp_content(&items)));
+                        result.map(|items| ToolOutput::Raw(images::to_mcp_content(&items)));
                     reply.send(output, false);
                 }),
             )?;
@@ -2022,6 +2133,7 @@ fn handle_tool_call(
                 cancel,
                 ReadTask::Tool {
                     lease,
+                    file_key: session.key.clone(),
                     name: name.to_string(),
                     args: call_args,
                     explicit_key,
@@ -2345,7 +2457,7 @@ mod tests {
         crate::store::sync(&mut st, &std::collections::BTreeSet::new(), &flattened, 0);
 
         let result = st.rtx(|r| {
-            dispatch::dispatch_read_tool("figmog_status", &json!({}), "connected", &r, None)
+            dispatch::dispatch_read_tool("figmog_status", &json!({}), "connected", &r, None, None)
         });
         let value = result
             .expect("figmog_status is a recognized local tool")
@@ -2355,8 +2467,9 @@ mod tests {
         // A non-figmog_ name is simply not recognized by the local
         // dispatcher — proving the namespace rule routes it away from the
         // local path without needing a live upstream to demonstrate it.
-        let result =
-            st.rtx(|r| dispatch::dispatch_read_tool("get_code", &json!({}), "connected", &r, None));
+        let result = st.rtx(|r| {
+            dispatch::dispatch_read_tool("get_code", &json!({}), "connected", &r, None, None)
+        });
         assert!(result.is_none());
     }
 

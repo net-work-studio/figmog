@@ -713,7 +713,12 @@ fn spawn_scripted_upstream(
                     Err(e) => panic!("accept: {e}"),
                 }
             };
-            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            // macOS can inherit the listener's nonblocking state on accept.
+            // Scripted reads must block until data arrives or the timeout expires.
+            stream.set_nonblocking(false).expect("set_blocking");
+            stream
+                .set_read_timeout(Some(TIMEOUT))
+                .expect("set_read_timeout");
             let body = read_request(&mut stream);
             let message: Value = serde_json::from_str(&body).unwrap();
             let id = message["id"].clone();
@@ -3173,7 +3178,7 @@ fn serve_e2e_import_only_store_reports_variable_snapshot_before_first_pull() {
         .clone();
     let direct_vars_json: Value = serde_json::from_slice(&direct_vars).unwrap();
     let direct_tokens = common::command()
-        .args(["tokens", "export", "--db"])
+        .args(["tokens", "export", "--stdout", "--db"])
         .arg(&db)
         .assert()
         .success()
@@ -3217,7 +3222,7 @@ fn serve_e2e_import_only_store_reports_variable_snapshot_before_first_pull() {
     // Token export shares the vars read, but must still render CSS after
     // socket routing rather than print the variables response as JSON.
     let routed_tokens = common::command()
-        .args(["tokens", "export"])
+        .args(["tokens", "export", "--stdout"])
         .current_dir(dir.path())
         .assert()
         .success()
@@ -3491,6 +3496,11 @@ fn relay_rejected_arguments_preserve_sole_reference_routing() {
             "figmog_images",
             json!({"file": KEY_B, "ids": ["1:1"], "scale": "invalid"}),
             "scale",
+        ),
+        (
+            "figmog_images",
+            json!({"file": KEY_B, "ids": ["1:1"], "renders": "false"}),
+            "renders",
         ),
     ] {
         let rejected = call(&mut stdin, &rx, 4, name, args);

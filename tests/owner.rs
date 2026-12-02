@@ -1315,6 +1315,7 @@ fn a_worktree_without_a_default_does_not_inherit_the_owners_file() {
 struct FakeFigma {
     state: Mutex<(String, Value)>,
     file_fetches: AtomicUsize,
+    image_requests: AtomicUsize,
 }
 
 fn serve_fake_figma(fake: Arc<FakeFigma>) -> String {
@@ -1336,6 +1337,9 @@ fn serve_fake_figma(fake: Arc<FakeFigma>) -> String {
                     }
                 }
                 let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
+                if path.contains("/images") {
+                    fake.image_requests.fetch_add(1, Ordering::SeqCst);
+                }
                 let (status, body) = {
                     let state = fake.state.lock().unwrap();
                     if path == format!("/v1/files/{KEY}/meta") {
@@ -1395,6 +1399,7 @@ fn three_worktrees_share_one_mirror_and_one_edit_pulls_once() {
     let fake = Arc::new(FakeFigma {
         state: Mutex::new(("2026-08-01T00:00:00Z".into(), common::fixture_v1())),
         file_fetches: AtomicUsize::new(0),
+        image_requests: AtomicUsize::new(0),
     });
     let api = serve_fake_figma(fake.clone());
     let cwds: Vec<PathBuf> = std::iter::once(repo.path().to_path_buf())
@@ -1529,6 +1534,340 @@ fn three_worktrees_share_one_mirror_and_one_edit_pulls_once() {
     );
     relay.finish();
     wait_owner_gone(repo.path());
+}
+
+/// NWS-2949: the relay passes the project's figmog.map.json to
+/// `figmog_spec` (an agent's own `map` wins), re-reading it per call, and
+/// an invalid map file is that call's error, naming the file and path.
+#[test]
+fn a_relay_maps_instances_with_the_projects_map() {
+    let repo = repo();
+    std::fs::write(
+        repo.path().join("figmog.toml"),
+        format!("[files]\ndefault = \"{KEY}\"\n"),
+    )
+    .unwrap();
+    let map = json!({"version": 1, "components": [{
+        "figma": {"component_set": "keyset21"},
+        "code": {"path": "src/Button.tsx", "export": "Button"},
+        "props": {"Size": {"prop": "size", "values": {"Large": "lg", "Small": "sm"}}}
+    }]});
+    std::fs::write(repo.path().join("figmog.map.json"), map.to_string()).unwrap();
+    seed(repo.path(), KEY, &common::fixture_v1());
+    let mut relay = spawn_relay(&mut relay_command(
+        repo.path(),
+        &["--no-watch", "--no-upstream"],
+    ));
+    relay.initialize();
+    let spec = relay.call("figmog_spec", json!({"id": "1:3"})).unwrap();
+    let code = &spec["node"]["instance"]["code_component"];
+    assert_eq!(code["jsx"], "<Button size=\"lg\" />", "{code}");
+    // State, Label, HasIcon and Icon have no prop: partial.
+    assert_eq!(code["coverage"], "partial");
+    // The agent's own map wins.
+    let mut other = map.clone();
+    other["components"][0]["code"]["export"] = json!("Btn");
+    let spec = relay
+        .call("figmog_spec", json!({"id": "1:3", "map": other}))
+        .unwrap();
+    assert_eq!(spec["node"]["instance"]["code_component"]["export"], "Btn");
+    std::fs::write(repo.path().join("figmog.map.json"), "{\"version\": 9}").unwrap();
+    let err = relay.call("figmog_spec", json!({"id": "1:3"})).unwrap_err();
+    assert!(
+        err.contains("figmog.map.json: version: unsupported 9"),
+        "{err}"
+    );
+    relay.finish();
+    wait_owner_gone(repo.path());
+}
+
+/// NWS-2952: with the shared owner running (it holds the store),
+/// `figmog assets export` reads, renders and fetches through it — cache
+/// hits only, no token — and the relay passes the project's asset manifest
+/// to `figmog_spec`, which then names the exported icon component and
+/// image file instead of raw ids.
+#[test]
+fn assets_export_routes_through_the_owner_and_the_relay_passes_the_manifest() {
+    use figmog::model::{Id, ImageBlobRec, ImagePinRec, Rec};
+    let repo = repo();
+    std::fs::write(
+        repo.path().join("figmog.toml"),
+        format!("[files]\ndefault = \"{OTHER}\"\n"),
+    )
+    .unwrap();
+    let mut fixture = common::fixture_v1();
+    fixture["document"]["children"][0]["children"][0]["fills"] = json!([
+        {"type": "IMAGE", "imageRef": "feed01", "scaleMode": "FILL"},
+        {"type": "IMAGE", "imageRef": "feed02", "scaleMode": "FILL"}
+    ]);
+    fixture["document"]["children"][1]["children"][0]["children"][1]["fills"] =
+        json!([{"type": "IMAGE", "imageRef": "dead01", "scaleMode": "FILL"}]);
+    seed(repo.path(), KEY, &fixture);
+    seed(repo.path(), OTHER, &fixture);
+    let mut png = b"\x89PNG\r\n\x1a\nsynthetic".to_vec();
+    png.resize(850 * 1024, 0);
+    let mut other_png = png.clone();
+    other_png.resize(1536 * 1024, 1);
+    {
+        let db = mirror_root(repo.path()).join(KEY).join("db");
+        let mut st = figmog::open_store!(&db);
+        let blob = |kind: &str, subject: &str, format: &str, bytes: Vec<u8>| {
+            let key = figmog::images::image_key(
+                kind,
+                subject,
+                if kind == "render" { format } else { "" },
+                1000,
+            );
+            (
+                key.clone(),
+                ImageBlobRec {
+                    key_hash: key,
+                    kind: kind.into(),
+                    subject: subject.into(),
+                    format: format.into(),
+                    scale_milli: 1000,
+                    file_version: "100".into(),
+                    bytes,
+                },
+            )
+        };
+        st.wtx(|tx| {
+            for id in ["2:2", "2:3"] {
+                let svg = format!(
+                    "<svg width=\"8\" height=\"8\" viewBox=\"0 0 8 8\" xmlns=\"http://www.w3.org/2000/svg\"><rect id=\"r{id}\" width=\"8\" height=\"8\" fill=\"#123456\"/></svg>"
+                );
+                let (key, rec) = blob("render", id, "svg", svg.into_bytes());
+                tx.upsert(&Id::ImageBlob(key.clone()), &Rec::ImageBlob(rec));
+                tx.upsert(
+                    &Id::ImagePin(key),
+                    &Rec::ImagePin(ImagePinRec {
+                        generation: figmog::images::RENDER_PIN_GENERATION,
+                        file_version: "100".into(),
+                    }),
+                );
+            }
+            let (key, rec) = blob("fill", "feed01", "png", png.clone());
+            tx.upsert(&Id::ImageBlob(key), &Rec::ImageBlob(rec));
+            let (key, rec) = blob("fill", "feed02", "png", other_png.clone());
+            tx.upsert(&Id::ImageBlob(key), &Rec::ImageBlob(rec));
+        });
+    }
+    let fake = Arc::new(FakeFigma {
+        state: Mutex::new(("2026-08-01T00:00:00Z".into(), fixture)),
+        file_fetches: AtomicUsize::new(0),
+        image_requests: AtomicUsize::new(0),
+    });
+    let api = serve_fake_figma(fake.clone());
+    let mut relay = spawn_relay(
+        relay_command(repo.path(), &["--no-watch", "--no-upstream"])
+            .env("FIGMA_TOKEN", "synthetic-token")
+            .env("FIGMOG_API_BASE", api),
+    );
+    relay.initialize();
+    let owner = discovery(repo.path()).expect("the owner is running");
+
+    let out = common::command()
+        .args([
+            "assets",
+            "export",
+            "--icons",
+            &format!("https://www.figma.com/design/{KEY}/x?node-id=2-1"),
+            "--images",
+            "1:1",
+        ])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary["written"], 8, "{summary}");
+    let names: Vec<&str> = summary["icons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["component"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["IconButtonLargeDefault", "IconButtonSmallHover"]);
+    let image = &summary["images"][0];
+    assert_eq!(image["image_ref"], "feed01");
+    let path = image["path"].as_str().unwrap();
+    assert_eq!(std::fs::read(repo.path().join(path)).unwrap(), png);
+    let image = &summary["images"][1];
+    assert_eq!(image["image_ref"], "feed02");
+    let other_path = image["path"].as_str().unwrap();
+    assert_eq!(
+        std::fs::read(repo.path().join(other_path)).unwrap(),
+        other_png
+    );
+    assert_eq!(fake.image_requests.load(Ordering::SeqCst), 0);
+
+    relay.send(
+        &json!({"jsonrpc": "2.0", "id": 700, "method": "tools/call", "params": {
+            "name": "figmog_images", "arguments": {"ids": ["1:1"], "renders": false, "file": KEY}
+        }}),
+    );
+    let preview = relay.response(700);
+    assert_eq!(preview["result"]["isError"], false, "{preview}");
+    assert!(
+        preview["result"]["content"][1]["mimeType"].is_null(),
+        "{preview}"
+    );
+    let error = relay
+        .call(
+            "figmog_internal_asset_stream",
+            json!({"ids": ["1:1"], "renders": false, "file": KEY}),
+        )
+        .unwrap_err();
+    assert!(error.contains("unknown tool"), "{error}");
+    let error = relay
+        .call(
+            "figmog_internal_asset_inventory",
+            json!({"icons": ["2:3"], "images": ["1:1"], "file": KEY}),
+        )
+        .unwrap_err();
+    assert!(error.contains("unknown tool"), "{error}");
+
+    // 1:3 is an instance of 2:2 (key22): the relay passes the manifest.
+    let spec = relay
+        .call("figmog_spec", json!({"id": "1:1", "file": KEY}))
+        .unwrap();
+    let button = spec["node"]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "1:3")
+        .unwrap();
+    assert_eq!(
+        button["content"]["assets"][0]["component"], "IconButtonLargeDefault",
+        "{button}"
+    );
+    assert_eq!(spec["node"]["content"]["assets"][0]["path"], path);
+    // The exported variant itself matches by node id in the resolved mirror.
+    let variant = format!("https://www.figma.com/design/{KEY}/x?node-id=2-2");
+    let spec = relay.call("figmog_spec", json!({"id": variant})).unwrap();
+    assert_eq!(
+        spec["node"]["content"]["assets"][0]["kind"], "icon",
+        "{spec}"
+    );
+    let mut manifest: Value =
+        serde_json::from_slice(&std::fs::read(repo.path().join("figmog.assets.json")).unwrap())
+            .unwrap();
+    let spec = relay
+        .call("figmog_spec", json!({"id": variant, "assets": manifest}))
+        .unwrap();
+    assert_eq!(
+        spec["node"]["content"]["assets"][0]["component"], "IconButtonLargeDefault",
+        "{spec}"
+    );
+
+    manifest["for_file"] = json!(KEY);
+    let spec = relay
+        .call(
+            "figmog_spec",
+            json!({"id": "2:2", "file": OTHER, "assets": manifest}),
+        )
+        .unwrap();
+    assert!(spec["node"]["content"]["assets"].is_null(), "{spec}");
+    common::command()
+        .args([
+            "assets",
+            "export",
+            "--icons",
+            &format!("https://www.figma.com/design/{KEY}/x?node-id=2-3"),
+        ])
+        .current_dir(repo.path())
+        .assert()
+        .success();
+    assert_eq!(fake.image_requests.load(Ordering::SeqCst), 0);
+    let mut next = fake.state.lock().unwrap().1.clone();
+    next["version"] = json!("101");
+    next["document"]["children"][1]["children"][0]["children"][1]["name"] =
+        json!("Size=Tiny, State=Pressed");
+    let saved = repo.path().join("saved-next.json");
+    std::fs::write(&saved, serde_json::to_vec(&next).unwrap()).unwrap();
+
+    // Pause the stream after its first chunk. A fresh pull must be able
+    // to publish the next version of this mirror before we drain the rest.
+    let call_socket = |tool: &str, args: Value| {
+        let mut socket =
+            std::os::unix::net::UnixStream::connect(owner["socket"].as_str().unwrap()).unwrap();
+        socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": tool, "arguments": args,
+        }});
+        writeln!(socket, "{request}").unwrap();
+        BufReader::new(socket)
+    };
+    let read = |reader: &mut BufReader<_>| {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let read_inventory = || {
+        let message = read(&mut call_socket(
+            "figmog_internal_asset_inventory",
+            json!({"icons": ["2:3"], "images": ["1:1"], "file": KEY}),
+        ));
+        assert_eq!(message["result"]["isError"], false, "{message}");
+        serde_json::from_str::<Value>(message["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap()
+    };
+    let planning = read_inventory();
+    assert_eq!(planning["revision"]["version"], "100");
+    let mut reader = call_socket(
+        "figmog_internal_asset_stream",
+        json!({"ids": ["1:1"], "renders": false, "file": KEY, "revision": planning["revision"]}),
+    );
+    let mut parts = Vec::new();
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        assert!(
+            line.len() <= 700 * 1024,
+            "oversized asset frame: {}",
+            line.len()
+        );
+        let message: Value = serde_json::from_str(&line).unwrap();
+        if message["id"] == 1 {
+            assert_eq!(
+                message["result"]["content"][0]["text"],
+                r#"{"streamed":true}"#
+            );
+            break;
+        }
+        assert_eq!(message["method"], "notifications/figmog/asset-part");
+        if parts.is_empty() {
+            common::command()
+                .args(["pull", KEY, "--fresh", "--from-file"])
+                .arg(&saved)
+                .current_dir(repo.path())
+                .timeout(Duration::from_secs(12))
+                .assert()
+                .success();
+            let status = relay.call("figmog_status", json!({"file": KEY})).unwrap();
+            assert_eq!(status["version"], "101");
+        }
+        parts.push(message["params"]["subject"].as_str().unwrap().to_string());
+    }
+    assert_eq!(parts, ["feed01", "feed01", "feed02", "feed02", "feed02"]);
+
+    let updated = read_inventory();
+    assert_eq!(updated["revision"]["version"], "101");
+    assert_ne!(planning["icons"], updated["icons"]);
+    let stale = read(&mut call_socket(
+        "figmog_internal_asset_stream",
+        json!({"ids": ["2:3"], "format": "svg", "file": KEY, "revision": planning["revision"]}),
+    ));
+    assert_eq!(stale["id"], 1, "{stale}");
+    assert!(
+        stale["error"]["message"]
+            .as_str()
+            .is_some_and(|error| error.contains("mirror changed")),
+        "{stale}"
+    );
+    assert_eq!(fake.image_requests.load(Ordering::SeqCst), 0);
+
+    relay.finish();
 }
 
 /// The detached owner must not keep a harness's inherited stream alive.
