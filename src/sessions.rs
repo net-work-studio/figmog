@@ -47,6 +47,7 @@ pub(crate) type ImageReply = Box<dyn FnOnce(Result<Vec<crate::images::ImageItem>
 pub(crate) enum ImageDelivery {
     Collect(ImageReply),
     Spool {
+        revision: Box<crate::model::FileMeta>,
         cancelled: Arc<AtomicBool>,
         reply: Box<dyn FnOnce(Result<File, String>) + Send>,
     },
@@ -1394,7 +1395,12 @@ fn open_session_inner(
                         let file = network_key.as_deref();
                         let download = &crate::api::download_bytes;
                         let scale_milli = images::scale_milli(scale);
-                        if let ImageDelivery::Spool { cancelled, .. } = &delivery {
+                        if let ImageDelivery::Spool {
+                            revision,
+                            cancelled,
+                            ..
+                        } = &delivery
+                        {
                             let check_client = || {
                                 if cancelled.load(Ordering::Relaxed) {
                                     Err("asset transfer's socket closed".to_string())
@@ -1411,15 +1417,21 @@ fn open_session_inner(
                                 spool.append(item).map_err(spool_error)
                             };
                             let misses = st.rtx(|(_, readers)| {
-                                crate::with_scan_readers!(readers, |r| images::scan_with(
-                                    &r,
-                                    render_ids,
-                                    fill_ids,
-                                    &format,
-                                    scale_milli,
-                                    policy,
-                                    emit,
-                                ))
+                                crate::with_scan_readers!(readers, |r| {
+                                    crate::assets::require_export_revision(
+                                        r.meta.get(&0).as_ref(),
+                                        revision,
+                                    )?;
+                                    images::scan_with(
+                                        &r,
+                                        render_ids,
+                                        fill_ids,
+                                        &format,
+                                        scale_milli,
+                                        policy,
+                                        emit,
+                                    )
+                                })
                             })?;
                             check_client()?;
                             images::resolve_with(

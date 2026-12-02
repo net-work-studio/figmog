@@ -1586,7 +1586,7 @@ impl<F: FnMut(&str, &Value) -> Result<ToolOutput, String>> mcp::ToolHandler for 
     }
 
     fn accepts_hidden(&self, name: &str) -> bool {
-        self.socket && (writes::is_internal(name) || name == ASSET_STREAM)
+        self.socket && (writes::is_internal(name) || matches!(name, ASSET_INVENTORY | ASSET_STREAM))
     }
 }
 
@@ -1857,6 +1857,8 @@ fn file_mismatch_note(msg: String, explicit_key: Option<&str>, url_key: Option<&
     }
 }
 
+/// Read the asset inventory from a single published view on the local socket.
+pub(crate) const ASSET_INVENTORY: &str = "figmog_internal_asset_inventory";
 /// Full asset payloads and one kind of image, for `assets export` on the
 /// local control socket. The MCP preview tool remains separately capped.
 pub(crate) const ASSET_STREAM: &str = "figmog_internal_asset_stream";
@@ -1927,6 +1929,20 @@ fn handle_tool_call(
     let asset_images = name == ASSET_STREAM;
     let image_args = (name == "figmog_images" || asset_images)
         .then(|| ImageArgs::parse(args))
+        .transpose()?;
+    let revision = asset_images
+        .then(|| {
+            serde::Deserialize::deserialize(&args["revision"])
+                .map_err(|error| format!("asset stream needs its inventory revision: {error}"))
+        })
+        .transpose()?;
+    let asset_roots = (name == ASSET_INVENTORY)
+        .then(|| {
+            Ok::<_, String>((
+                dispatch::arg_str_array(args, "icons")?.unwrap_or_default(),
+                dispatch::arg_str_array(args, "images")?.unwrap_or_default(),
+            ))
+        })
         .transpose()?;
     if name == "figmog_files" {
         let read = manager.files_read();
@@ -2055,6 +2071,17 @@ fn handle_tool_call(
         {
             session.request_pull(false, interval);
         }
+        if let Some((icons, images)) = asset_roots {
+            let lease = session.lease_for(name)?;
+            return offload.defer_read(
+                cancel,
+                ReadTask::AssetInventory {
+                    lease,
+                    icons,
+                    images,
+                },
+            );
+        }
         if let Some(images) = image_args {
             // Failed first mirrors share the data-read retry path above.
             // Once ready, the file's worker scans, fetches and caches;
@@ -2066,7 +2093,7 @@ fn handle_tool_call(
                 (true, true) => Selection::Renders,
                 (true, false) => Selection::Both,
             };
-            if asset_images {
+            if let Some(revision) = revision {
                 session.deliver_images(
                     &images.ids,
                     &images.format,
@@ -2074,6 +2101,7 @@ fn handle_tool_call(
                     selection,
                     images.policy,
                     sessions::ImageDelivery::Spool {
+                        revision: Box::new(revision),
                         cancelled: cancel.clone(),
                         reply: Box::new(move |result| reply.send_asset(result)),
                     },

@@ -347,7 +347,7 @@ fn reserved_theme_utility(prefix: &str, suffix: &str) -> bool {
             &["screen-"],
         ),
         "rounded" => (
-            "none full",
+            "none full t r b l s e tl tr br bl ss se ee es",
             &[
                 "t-", "r-", "b-", "l-", "s-", "e-", "tl-", "tr-", "br-", "bl-", "ss-", "se-",
                 "ee-", "es-",
@@ -545,6 +545,7 @@ mod tests {
             ("width", "--spacing-auto", "--size-auto"),
             ("max-width", "--spacing-prose", "--spacing-prose"),
             ("border-radius", "--radius-none", "--radius-none"),
+            ("border-radius", "--radius-t", "--radius-t"),
         ] {
             let value = CssVal {
                 value: format!("var({token})"),

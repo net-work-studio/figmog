@@ -555,7 +555,7 @@ fn agents_block(settings: &Settings) -> String {
          - `figmog pull` refreshes the mirror; `figmog doctor` checks the setup; \
          `figmog settings` prints the settings below.\n\
          - Stack: {framework} + {styling}. Design tokens live in `{tokens}` (written by \
-         `figmog tokens export --out {tokens}`); use them instead of hard-coded values.\n\
+         `figmog tokens export`); use them instead of hard-coded values.\n\
          - Verify against the design at {viewports} wide, {scheme} mode, {state} state.\n\
          - Never commit `.figmog/` or `figmog.local.toml`.\n\
          {AGENTS_END}\n",
@@ -707,6 +707,14 @@ mod tests {
                 .unwrap_err()
                 .contains("unbalanced")
         );
+    }
+
+    #[test]
+    fn agents_block_lets_token_export_resolve_the_configured_path() {
+        let mut settings = settings();
+        settings.stack.tokens = "src/design tokens.css".into();
+        let block = agents_block(&settings);
+        assert!(block.contains("`src/design tokens.css` (written by `figmog tokens export`)"));
     }
 
     #[test]

@@ -1793,6 +1793,13 @@ fn assets_export_routes_through_the_owner_and_the_relay_passes_the_manifest() {
         )
         .unwrap_err();
     assert!(error.contains("unknown tool"), "{error}");
+    let error = relay
+        .call(
+            "figmog_internal_asset_inventory",
+            json!({"icons": ["2:3"], "images": ["1:1"], "file": KEY}),
+        )
+        .unwrap_err();
+    assert!(error.contains("unknown tool"), "{error}");
 
     // 1:3 is an instance of 2:2 (key22): the relay passes the manifest.
     let spec = relay
@@ -1884,18 +1891,43 @@ fn assets_export_routes_through_the_owner_and_the_relay_passes_the_manifest() {
 
     let mut next = fake.state.lock().unwrap().1.clone();
     next["version"] = json!("101");
+    next["document"]["children"][1]["children"][0]["children"][1]["name"] =
+        json!("Size=Tiny, State=Pressed");
     let saved = repo.path().join("saved-next.json");
     std::fs::write(&saved, serde_json::to_vec(&next).unwrap()).unwrap();
 
     // Pause the stream after its first chunk. A fresh pull must be able
     // to publish the next version of this mirror before we drain the rest.
-    let mut socket =
-        std::os::unix::net::UnixStream::connect(owner["socket"].as_str().unwrap()).unwrap();
-    socket.set_read_timeout(Some(TIMEOUT)).unwrap();
-    writeln!(socket, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-        "name": "figmog_internal_asset_stream", "arguments": {"ids": ["1:1"], "renders": false, "file": KEY}
-    }})).unwrap();
-    let mut reader = BufReader::new(socket);
+    let call_socket = |tool: &str, args: Value| {
+        let mut socket =
+            std::os::unix::net::UnixStream::connect(owner["socket"].as_str().unwrap()).unwrap();
+        socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": tool, "arguments": args,
+        }});
+        writeln!(socket, "{request}").unwrap();
+        BufReader::new(socket)
+    };
+    let read = |reader: &mut BufReader<_>| {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let read_inventory = || {
+        let message = read(&mut call_socket(
+            "figmog_internal_asset_inventory",
+            json!({"icons": ["2:3"], "images": ["1:1"], "file": KEY}),
+        ));
+        assert_eq!(message["result"]["isError"], false, "{message}");
+        serde_json::from_str::<Value>(message["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap()
+    };
+    let planning = read_inventory();
+    assert_eq!(planning["revision"]["version"], "100");
+    let mut reader = call_socket(
+        "figmog_internal_asset_stream",
+        json!({"ids": ["1:1"], "renders": false, "file": KEY, "revision": planning["revision"]}),
+    );
     let mut parts = Vec::new();
     loop {
         let mut line = String::new();
@@ -1928,6 +1960,22 @@ fn assets_export_routes_through_the_owner_and_the_relay_passes_the_manifest() {
         parts.push(message["params"]["subject"].as_str().unwrap().to_string());
     }
     assert_eq!(parts, ["feed01", "feed01", "feed02", "feed02", "feed02"]);
+
+    let updated = read_inventory();
+    assert_eq!(updated["revision"]["version"], "101");
+    assert_ne!(planning["icons"], updated["icons"]);
+    let stale = read(&mut call_socket(
+        "figmog_internal_asset_stream",
+        json!({"ids": ["2:3"], "format": "svg", "file": KEY, "revision": planning["revision"]}),
+    ));
+    assert_eq!(stale["id"], 1, "{stale}");
+    assert!(
+        stale["error"]["message"]
+            .as_str()
+            .is_some_and(|error| error.contains("mirror changed")),
+        "{stale}"
+    );
+    assert_eq!(fake.image_requests.load(Ordering::SeqCst), 0);
 
     relay.finish();
 }
