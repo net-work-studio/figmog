@@ -1,0 +1,25 @@
+.github/workflows/react.yml
+  s_30dbe10397e4ca::t_5f7383ebc1280b 34-37
+packages/react/test/spec.test.ts
+  s_30dbe10397e4ca::t_5f7383ebc1280b 6
+tests/it/tokens.rs
+  s_30dbe10397e4ca::t_5f7383ebc1280b 17
+.github/workflows/ci.yml
+  s_30dbe10397e4ca::t_5f7383ebc1280b 33-36
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d7ce91d34666acdbfc0dc7ce9bb9b7d4e3f85ab8",
+  "prompts": {},
+  "sessions": {
+    "s_30dbe10397e4ca": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2dc2472c-7d0f-49ad-9711-99c1756cefa0",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "az3ta <24527778+az3ta@users.noreply.github.com>"
+    }
+  }
+}
