@@ -1,9 +1,29 @@
 name: CI
 
+# The repository is public, so GitHub-hosted standard runners (Linux and
+# macOS) cost nothing; ubuntu-latest is a 4 vCPU / 16 GB machine for public
+# repositories. Changes that cannot affect the Rust build (docs, the npm
+# package and examples, which have their own workflow) skip this one.
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'LICENSE'
+      - 'packages/react/**'
+      - 'examples/**'
+      - '.github/workflows/react.yml'
+      - '.github/workflows/release.yml'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'LICENSE'
+      - 'packages/react/**'
+      - 'examples/**'
+      - '.github/workflows/react.yml'
+      - '.github/workflows/release.yml'
   workflow_dispatch:
 
 permissions:
@@ -11,47 +31,50 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Superseded PR pushes are cancelled; every main commit is checked.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Incremental artifacts are useless on a fresh checkout and bloat the cache.
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
 
 jobs:
   test:
+    name: test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        # Keep the existing Ubuntu check name for PRs and main pushes.
-        # macOS runs only on demand through Actions → CI → Run workflow.
-        runner:
-          - ${{ github.event_name == 'workflow_dispatch' && 'blacksmith-6vcpu-macos-15' || 'blacksmith-4vcpu-ubuntu-2404' }}
-    runs-on: ${{ matrix.runner }}
+        # PRs: Linux only. main pushes and manual runs also check macOS.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-15"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.os == 'ubuntu-latest' && 20 || 40 }}
     steps:
       - uses: actions/checkout@v5
 
       - name: Install stable Rust
         run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
           rustup default stable
-          rustup component add rustfmt clippy
 
-      - name: Cache cargo registry, git, and build output
-        uses: actions/cache@v5
+      # Cheapest check first: no build needed.
+      - name: cargo fmt --check
+        run: cargo fmt --check
+
+      # Keyed on the rustc version and Cargo.lock; prunes figmog's own
+      # artifacts so the cache holds dependencies only. Only main saves, so
+      # PR branches never evict main's cache.
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: cargo clippy
+        run: cargo clippy --locked --no-deps --all-targets -- -D warnings
 
       - name: cargo test
         run: cargo test --locked
 
-      - name: cargo clippy
-        run: cargo clippy --no-deps --all-targets -- -D warnings
-
-      - name: cargo fmt --check
-        run: cargo fmt --check
-
       - name: cargo doc
-        run: cargo doc --no-deps
+        run: cargo doc --locked --no-deps
         env:
           RUSTDOCFLAGS: -D warnings

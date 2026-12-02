@@ -1,6 +1,4 @@
-#![recursion_limit = "256"]
-
-mod common;
+use crate::common;
 
 use figmog::flatten::flatten_file;
 use figmog::model::{ComponentRec, Id, NodeRec, Rec};

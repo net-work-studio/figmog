@@ -51,4 +51,11 @@ assert_cmd = "2"
 postcard = { version = "1", features = ["use-std"] }
 
 [profile.dev]
-opt-level = 3 # required for reasonable fold/anny perf
+opt-level = 1
+
+# Dependencies (fold/fjall, serde_json, ...) need full optimization for
+# reasonable fold/anny perf; they are compiled once and cached. figmog itself
+# is rebuilt on every change, so it stays at opt-level 1, which keeps tests
+# fast without paying opt-level 3's compile time on each edit and CI run.
+[profile.dev.package."*"]
+opt-level = 3

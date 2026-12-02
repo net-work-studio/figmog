@@ -1,8 +1,6 @@
-#![recursion_limit = "256"]
-
 //! Project config and mirror-root discovery end to end (spec §16).
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::{Path, PathBuf};

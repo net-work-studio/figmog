@@ -1,8 +1,6 @@
-#![recursion_limit = "256"]
-
 //! Regression coverage for project discovery and migration review feedback.
 
-mod common;
+use crate::common;
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;

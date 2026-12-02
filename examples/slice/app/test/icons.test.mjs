@@ -1,7 +1,7 @@
 // NWS-2952: the icon components `figmog assets export` generates, rendered
 // by React. The components are the golden export in
 // `tests/fixtures/assets/export/src/icons/` (kept current by `cargo test
-// --test assets`, so no cargo build is needed here), compiled with Vite's
+// --test it assets::`, so no cargo build is needed here), compiled with Vite's
 // JSX transform and rendered to markup with react-dom/server — no DOM
 // emulation, no browser.
 //

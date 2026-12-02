@@ -12,9 +12,7 @@
 //! The `Ok(None)`/403-404 gating on the network call itself is covered by
 //! `api::tests` instead.
 
-#![recursion_limit = "256"]
-
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 
@@ -23,7 +21,7 @@ use figmog::store::{Churn, collect_sweepable, collect_variable_ids, sync};
 use figmog::vars::parse_variables_export;
 
 fn export() -> serde_json::Value {
-    serde_json::from_str(include_str!("fixtures/variables-export.json")).unwrap()
+    serde_json::from_str(include_str!("../fixtures/variables-export.json")).unwrap()
 }
 
 #[test]

@@ -1,6 +1,4 @@
-#![recursion_limit = "256"]
-
-mod common;
+use crate::common;
 
 #[test]
 fn token_and_spec_reads_do_not_create_missing_stores() {
@@ -232,7 +230,7 @@ fn pull_fresh_turns_geometry_back_off() {
 fn seed_fresh_reset_state(db: &std::path::Path) -> Vec<figmog::model::Id> {
     use figmog::model::{Id, ImageBlobRec, Rec};
 
-    let export = serde_json::from_str(include_str!("fixtures/variables-export.json")).unwrap();
+    let export = serde_json::from_str(include_str!("../fixtures/variables-export.json")).unwrap();
     let mut recs = figmog::vars::parse_variables_export(&export).unwrap();
     recs.push((
         Id::ImageBlob("synthetic-image".into()),
@@ -782,7 +780,7 @@ fn at_filters_hidden_branches_and_subtrees_before_sorting_and_limiting() {
 /// `stats` — both walk `parent_id` chains, and both become MCP tool bodies
 /// inside `figmog serve`'s single-threaded loop, where a hang would stall
 /// the whole server. Hand-upsert two nodes whose parents point at each
-/// other (same hand-upsert pattern as `tests/sync.rs`), bypassing
+/// other (same hand-upsert pattern as `tests/it/sync.rs`), bypassing
 /// `flatten`/`sync` entirely so the cycle can't be prevented upstream.
 #[test]
 fn parent_cycle_does_not_hang_path_or_stats() {
@@ -891,7 +889,7 @@ fn children_cycle_does_not_hang_under_scoping() {
 fn import_variables_upgrades_vars_to_authoritative() {
     let (dir, db) = fixture_db();
     let export = dir.path().join("vars.json");
-    std::fs::write(&export, include_str!("fixtures/variables-export.json")).unwrap();
+    std::fs::write(&export, include_str!("../fixtures/variables-export.json")).unwrap();
 
     common::command()
         .args(["import-variables", export.to_str().unwrap(), "--db", &db])
@@ -926,7 +924,7 @@ fn import_variables_upgrades_vars_to_authoritative() {
 fn import_variables_output_shape_is_the_variable_count_alone() {
     let (dir, db) = fixture_db();
     let export = dir.path().join("vars.json");
-    std::fs::write(&export, include_str!("fixtures/variables-export.json")).unwrap();
+    std::fs::write(&export, include_str!("../fixtures/variables-export.json")).unwrap();
 
     let out = common::command()
         .args(["import-variables", export.to_str().unwrap(), "--db", &db])
@@ -1919,7 +1917,7 @@ fn resolve_vars_marks_bindings_unresolved_with_no_variables_table() {
 fn resolve_vars_resolves_imported_variables_on_get_dump_and_styles_values() {
     let (dir, db) = fixture_db();
     let export = dir.path().join("vars.json");
-    std::fs::write(&export, include_str!("fixtures/variables-export.json")).unwrap();
+    std::fs::write(&export, include_str!("../fixtures/variables-export.json")).unwrap();
     common::command()
         .args(["import-variables", export.to_str().unwrap(), "--db", &db])
         .assert()

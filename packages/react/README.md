@@ -173,7 +173,7 @@ against the real figmog binary is `examples/dev-plugin`'s test.
 
 `test/tokens.test.ts` checks `figmog tokens export` (NWS-2967, NWS-2948) in a real
 browser: it compiles the Rust golden file `tests/fixtures/tokens/export.css`
-(repository root; kept current by `cargo test --test tokens`, so no cargo
+(repository root; kept current by `cargo test --test it tokens::`, so no cargo
 build is needed here) together with `@import "tailwindcss"` using Tailwind's
 own `compile` API, loads the result in Chromium and asserts the computed
 colours, padding and radius of `bg-brand`, `p-card`, `rounded-md`, ... in

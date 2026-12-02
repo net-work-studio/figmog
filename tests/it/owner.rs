@@ -1,5 +1,3 @@
-#![recursion_limit = "256"]
-
 //! End-to-end tests of the repository's shared background figmog
 //! (NWS-2953): every `figmog serve` is a stdio relay to one detached owner
 //! per mirror root. Drives real relays (the compiled binary) in synthetic
@@ -7,7 +5,7 @@
 //! the one-pull-per-edit acceptance test. Owners are counted by process
 //! inspection: `/proc` on Linux, `ps` and `lsof` elsewhere (macOS).
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};

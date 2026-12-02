@@ -1,5 +1,3 @@
-#![recursion_limit = "256"]
-
 //! `figmog tokens export | diff | check` (NWS-2967, NWS-2948) end to end:
 //! synthetic variable snapshots imported into a fresh `--db` store, or a
 //! project's mirror, and exported.
@@ -18,7 +16,7 @@
 //! files after an intended change: `FIGMOG_BLESS=1 cargo test --test
 //! tokens`.
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -3,7 +3,7 @@
 // to the variable values of each mode — also through nested theme aliases
 // and with independent collections' modes nested either way. The inputs are
 // the Rust golden files `tests/fixtures/tokens/export.css` and `modes.css`
-// (kept current by `cargo test --test tokens`), so this test needs no cargo
+// (kept current by `cargo test --test it tokens::`), so this test needs no cargo
 // build.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";

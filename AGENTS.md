@@ -69,7 +69,7 @@ removed) verbatim, for provenance only — don't treat them as current.
   meaning, re-read fjall's `worker_pool.rs`/`journal` sealing logic, and
   run `cargo test --lib compact` (`journal_shrinks_after_compaction`
   fails if the journal stops shrinking) plus the ignored
-  `cargo test --test compact -- --ignored --nocapture` benchmark.
+  `cargo test --test it compact:: -- --ignored --nocapture` benchmark.
 - **The empty `[workspace]` table in `Cargo.toml` is deliberate, not
   leftover.** It guards against Cargo silently treating figmog as a
   member of some *enclosing* workspace if this repo is ever checked out
