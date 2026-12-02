@@ -1,0 +1,63 @@
+src/serve.rs
+  s_76f6a487f08716::t_b1a960459c652b 1589,1860-1861,1927-1935,1938-1940,2068-2069,2090
+  s_76f6a487f08716::t_a09c25a5cd0d24 1936-1937,2097
+  s_76f6a487f08716::t_01024eae91debf 2070-2077
+  s_76f6a487f08716::t_d8353a442cab1b 2078
+tests/tokens.rs
+  s_76f6a487f08716::t_d708b5e415011e 304,322-323,325-326,332,806-821
+src/serve/reads.rs
+  s_76f6a487f08716::t_f622383f3c0542 56-60,87-93,107
+  s_76f6a487f08716::t_01024eae91debf 82-86
+src/cli/assets.rs
+  s_76f6a487f08716::t_01024eae91debf 31-33,298-303,435-437
+  s_76f6a487f08716::t_730e9dc9e92ba7 6-11,35,180-185,200-201,286,288,296-297,319,325,400,430
+  s_76f6a487f08716::t_b76926a09287c8 326-328
+src/cli/init.rs
+  s_76f6a487f08716::t_c07c5cd45d2c03 558,712-717
+  s_c87ff6ad4e214a::t_19eb8089b755fe 718-719
+src/tokens.rs
+  s_76f6a487f08716::t_01f40edf1228cf 212-216,220-242,248-253,2001-2013,2016-2023
+  s_76f6a487f08716::t_3cd7b8d65153a8 243-247
+src/serve/relay.rs
+  s_76f6a487f08716::t_6a88105e9f11ed 647
+src/assets.rs
+  s_76f6a487f08716::t_01024eae91debf 377-378
+  s_76f6a487f08716::t_dc3453db7d9578 37-38,41-43,199,236,360-374,379-417
+  s_76f6a487f08716::t_b18795c14eb585 375-376
+  s_76f6a487f08716::t_cf968c68a133b7 418
+tests/owner.rs
+  s_76f6a487f08716::t_c54eee56565fe9 1862-1867
+  s_76f6a487f08716::t_acfe2d4806ad6c 1722-1728,1784-1785,1791-1820,1854-1861,1868
+  s_76f6a487f08716::t_28d5b87bfaf3fc 1869
+src/sessions.rs
+  s_76f6a487f08716::t_d2a020278acceb 1384,1407,1410
+  s_76f6a487f08716::t_01024eae91debf 1385-1389,1408-1409
+  s_76f6a487f08716::t_d0361db86f009d 50
+docs/SPEC.md
+  s_76f6a487f08716::t_0dfd396a4304bb 2101-2105
+  s_76f6a487f08716::t_0010c1c28c59e6 1620-1621,3072-3078
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "51d08dd472e62d0d23cced3d64435f96c65a8ba7",
+  "prompts": {},
+  "sessions": {
+    "s_76f6a487f08716": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a236b4-3ce4-7602-bea1-0e77a7dd8c8d",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "az3ta <24527778+az3ta@users.noreply.github.com>"
+    },
+    "s_c87ff6ad4e214a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a236c9-da71-7643-96a8-d9e0962d3654",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "az3ta <24527778+az3ta@users.noreply.github.com>"
+    }
+  }
+}
