@@ -1,0 +1,21 @@
+packages/react/src/vite.ts
+  s_a33beb85f3aaae::t_298f77268891ea 87-88,109-110,161-164,173
+packages/react/test/plugin.test.ts
+  s_a33beb85f3aaae::t_9023d9d46f2c83 177-205
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1da70827423408055c6de3abc88d4a519ab2548b",
+  "prompts": {},
+  "sessions": {
+    "s_a33beb85f3aaae": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2372d-d278-7c60-859b-a93efb96bf1e",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "az3ta <24527778+az3ta@users.noreply.github.com>"
+    }
+  }
+}
