@@ -1,0 +1,19 @@
+src/spec/css.rs
+  s_76f6a487f08716::t_9581715285d4c8 350,548
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "29d9cf3f6d2b30a378f5b82d34df71a3286b7157",
+  "prompts": {},
+  "sessions": {
+    "s_76f6a487f08716": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a236b4-3ce4-7602-bea1-0e77a7dd8c8d",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "az3ta <24527778+az3ta@users.noreply.github.com>"
+    }
+  }
+}
