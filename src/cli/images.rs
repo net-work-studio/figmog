@@ -41,6 +41,7 @@ pub(super) fn cmd_images(
     format: String,
     scale: Option<f64>,
     out: Option<PathBuf>,
+    policy: images::RenderPolicy,
 ) -> Result<(), String> {
     let out_dir = out.unwrap_or_else(|| PathBuf::from("figmog-images"));
 
@@ -48,11 +49,18 @@ pub(super) fn cmd_images(
         && let Some(result) = socket::try_call(
             root,
             "figmog_images",
-            json!({"ids": ids, "format": format, "scale": scale, "file": db.key}),
+            json!({
+                "ids": ids,
+                "format": format,
+                "scale": scale,
+                "file": db.key,
+                "reuse": policy.reuse,
+                "refresh": policy.refresh,
+            }),
         ) {
         from_socket_result(result?)?
     } else {
-        fetch_direct(db, &ids, &format, scale)?
+        fetch_direct(db, &ids, &format, scale, policy)?
     };
 
     std::fs::create_dir_all(&out_dir)
@@ -118,23 +126,16 @@ fn fetch_direct(
     ids: &[String],
     format: &str,
     scale: Option<f64>,
+    policy: images::RenderPolicy,
 ) -> Result<Vec<Fetched>, String> {
     let node_ids = images::normalize_ids(ids);
     let scale_m = images::scale_milli(scale);
     let mut st = db.open_existing(|path| crate::open_store!(path))?;
-    let scanned = st.rtx(
-        |((nodes, ..), _, _, _, _, _, meta, _, _, images_table, pins, _)| {
-            images::scan(
-                &nodes,
-                &meta,
-                &images_table,
-                &pins,
-                &node_ids,
-                format,
-                scale_m,
-            )
-        },
-    );
+    let scanned = st.rtx(|readers| {
+        crate::with_scan_readers!(readers, |r| images::scan(
+            &r, &node_ids, format, scale_m, policy
+        ))
+    });
     // An explicit store has no network identity. Cache extraction needs
     // neither that identity nor credentials, even for a mixed hit/miss batch.
     let token = match db.key {
@@ -165,8 +166,8 @@ fn fetch_direct(
 
 /// Decode a socket-routed `figmog_images` tool result (the raw MCP
 /// `{"content": [...], "isError": ...}` object — see
-/// `socket::try_call` for how this tool retains its MCP envelope) back into [`Fetched`] rows: the
-/// manifest lives in `content[0]`'s text (always present, always first —
+/// `socket::try_call`) back into [`Fetched`] rows. The manifest lives in
+/// `content[0]`'s text (always present, always first —
 /// `images::to_mcp_content`'s own ordering contract), and every
 /// `image`/oversized-`text` block after it carries the same `id`/`ref` tag
 /// as its manifest row, matched by that tag rather than by position (an

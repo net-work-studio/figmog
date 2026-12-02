@@ -358,6 +358,7 @@ fn images_without_renders_fetch_fills_only() {
                 } else {
                     crate::images::Selection::Fills
                 },
+                Default::default(),
                 Box::new(move |result| {
                     let kinds = result.map(|items| {
                         items
@@ -411,6 +412,7 @@ fn a_pull_taking_the_worker_answers_queued_images_busy() {
             "png",
             None,
             crate::images::Selection::Both,
+            Default::default(),
             reply("first"),
         )
         .unwrap();
@@ -424,6 +426,7 @@ fn a_pull_taking_the_worker_answers_queued_images_busy() {
             "png",
             None,
             crate::images::Selection::Both,
+            Default::default(),
             reply("queued"),
         )
         .unwrap();
@@ -712,6 +715,7 @@ fn a_poll_due_during_images_gets_the_worker_before_queued_images() {
             "png",
             None,
             crate::images::Selection::Both,
+            Default::default(),
             reply("first"),
         )
         .unwrap();
@@ -727,6 +731,7 @@ fn a_poll_due_during_images_gets_the_worker_before_queued_images() {
             "png",
             None,
             crate::images::Selection::Both,
+            Default::default(),
             reply("second"),
         )
         .unwrap();
@@ -786,6 +791,7 @@ fn no_watch_images_do_not_dispatch_a_due_watch_retry() {
             "png",
             None,
             crate::images::Selection::Both,
+            Default::default(),
             reply("first"),
         )
         .unwrap();
@@ -799,6 +805,7 @@ fn no_watch_images_do_not_dispatch_a_due_watch_retry() {
             "png",
             None,
             crate::images::Selection::Both,
+            Default::default(),
             reply("second"),
         )
         .unwrap();

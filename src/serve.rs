@@ -1867,6 +1867,7 @@ struct ImageArgs {
     format: String,
     scale: Option<f64>,
     renders: bool,
+    policy: crate::images::RenderPolicy,
 }
 
 impl ImageArgs {
@@ -1877,6 +1878,11 @@ impl ImageArgs {
             format: dispatch::arg_str(args, "format")?.unwrap_or_else(|| "png".into()),
             scale: dispatch::arg_f64(args, "scale")?,
             renders: dispatch::arg_bool_opt(args, "renders")?.unwrap_or(true),
+            policy: crate::images::RenderPolicy {
+                reuse: dispatch::arg_bool_opt(args, "reuse")?.unwrap_or(false),
+                refresh: dispatch::arg_bool_opt(args, "refresh")?.unwrap_or(false),
+                ..Default::default()
+            },
         })
     }
 }
@@ -2093,6 +2099,7 @@ fn handle_tool_call(
                     &images.format,
                     images.scale,
                     selection,
+                    images.policy,
                     sessions::ImageDelivery::Spool {
                         revision: Box::new(revision),
                         cancelled: cancel.clone(),
@@ -2106,6 +2113,7 @@ fn handle_tool_call(
                 &images.format,
                 images.scale,
                 selection,
+                images.policy,
                 Box::new(move |result| {
                     let output =
                         result.map(|items| ToolOutput::Raw(images::to_mcp_content(&items)));
