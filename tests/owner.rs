@@ -1887,7 +1887,8 @@ fn assets_export_routes_through_the_owner_and_the_relay_passes_the_manifest() {
             .contains("mirrored version \"100\""),
         "{render}"
     );
-    assert!(fake.image_requests.load(Ordering::SeqCst) > 0);
+    let requests_after_refresh = fake.image_requests.load(Ordering::SeqCst);
+    assert!(requests_after_refresh > 0);
 
     let mut next = fake.state.lock().unwrap().1.clone();
     next["version"] = json!("101");
@@ -1975,7 +1976,10 @@ fn assets_export_routes_through_the_owner_and_the_relay_passes_the_manifest() {
             .is_some_and(|error| error.contains("mirror changed")),
         "{stale}"
     );
-    assert_eq!(fake.image_requests.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        fake.image_requests.load(Ordering::SeqCst),
+        requests_after_refresh
+    );
 
     relay.finish();
 }
