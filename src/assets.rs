@@ -280,12 +280,12 @@ fn hidden(n: &Value) -> bool {
     n["visible"] == false
 }
 
-fn has_components(n: &Value) -> bool {
-    n["children"].as_array().into_iter().flatten().any(|c| {
-        !hidden(c)
-            && (matches!(c["type"].as_str(), Some("COMPONENT" | "COMPONENT_SET"))
-                || has_components(c))
-    })
+fn visible_children(node: &Value) -> impl DoubleEndedIterator<Item = &Value> {
+    node["children"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|child| !hidden(child))
 }
 
 /// The icons under one icon root (the `figmog_subtree` answer for it):
@@ -297,44 +297,46 @@ fn has_components(n: &Value) -> bool {
 /// - anything else (a component, an instance, a vector, a frame of
 ///   vectors): the node itself is one icon.
 pub(crate) fn find_icons(tree: &Value, inventory: &Inventory) -> Vec<IconSource> {
-    fn walk(n: &Value, inv: &Inventory, out: &mut Vec<IconSource>) {
-        for c in n["children"].as_array().into_iter().flatten() {
-            if hidden(c) {
-                continue;
-            }
-            match c["type"].as_str() {
-                Some("COMPONENT_SET") => set(c, out),
-                Some("COMPONENT") => {
-                    let id = c["id"].as_str().unwrap_or_default();
-                    out.push(source_for(c, inv.set_names.get(id).map(String::as_str)));
-                }
-                _ => walk(c, inv, out),
-            }
-        }
-    }
     fn set(n: &Value, out: &mut Vec<IconSource>) {
         let set_name = n["name"].as_str().unwrap_or_default();
-        for v in n["children"].as_array().into_iter().flatten() {
-            if !hidden(v) && v["type"] == "COMPONENT" {
-                out.push(source_for(v, Some(set_name)));
-            }
-        }
+        out.extend(
+            visible_children(n)
+                .filter(|variant| variant["type"] == "COMPONENT")
+                .map(|variant| source_for(variant, Some(set_name))),
+        );
     }
+    let source = |node: &Value| {
+        let id = node["id"].as_str().unwrap_or_default();
+        source_for(node, inventory.set_names.get(id).map(String::as_str))
+    };
     let mut out = Vec::new();
     match tree["type"].as_str() {
-        Some("COMPONENT_SET") => set(tree, &mut out),
-        Some("CANVAS" | "SECTION" | "FRAME" | "GROUP" | "DOCUMENT") if has_components(tree) => {
-            walk(tree, inventory, &mut out)
+        Some("COMPONENT_SET") => {
+            set(tree, &mut out);
+            return out;
         }
-        _ => {
-            let id = tree["id"].as_str().unwrap_or_default();
-            out.push(source_for(
-                tree,
-                inventory.set_names.get(id).map(String::as_str),
-            ));
+        Some("CANVAS" | "SECTION" | "FRAME" | "GROUP" | "DOCUMENT") => {
+            // Reverse pushes retain the subtree's depth-first child order.
+            let mut pending: Vec<_> = visible_children(tree).rev().collect();
+            let mut found_component = false;
+            while let Some(node) = pending.pop() {
+                match node["type"].as_str() {
+                    Some("COMPONENT_SET") => set(node, &mut out),
+                    Some("COMPONENT") => out.push(source(node)),
+                    _ => {
+                        pending.extend(visible_children(node).rev());
+                        continue;
+                    }
+                }
+                found_component = true;
+            }
+            if found_component {
+                return out;
+            }
         }
+        _ => {}
     }
-    out
+    vec![source(tree)]
 }
 
 /// Every visible `IMAGE` fill's imageRef under `tree`, with the visible
@@ -343,17 +345,18 @@ pub(crate) fn find_image_fills(tree: &Value, out: &mut BTreeMap<String, BTreeSet
     if hidden(tree) {
         return;
     }
-    let id = tree["id"].as_str().unwrap_or_default();
-    for paint in tree["fills"].as_array().into_iter().flatten() {
-        if paint["type"] == "IMAGE"
-            && paint["visible"] != false
-            && let Some(r) = paint["imageRef"].as_str()
-        {
-            out.entry(r.to_string()).or_default().insert(id.to_string());
+    let mut pending = vec![tree];
+    while let Some(node) = pending.pop() {
+        let id = node["id"].as_str().unwrap_or_default();
+        for paint in node["fills"].as_array().into_iter().flatten() {
+            if paint["type"] == "IMAGE"
+                && paint["visible"] != false
+                && let Some(r) = paint["imageRef"].as_str()
+            {
+                out.entry(r.to_string()).or_default().insert(id.to_string());
+            }
         }
-    }
-    for c in tree["children"].as_array().into_iter().flatten() {
-        find_image_fills(c, out);
+        pending.extend(visible_children(node).rev());
     }
 }
 
@@ -1049,6 +1052,44 @@ impl AssetIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deeply_nested_asset_walks_preserve_child_order() {
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let mut first = OwnedValue(json!({
+                    "id": "1:2", "name": "First", "type": "COMPONENT",
+                    "fills": [{"type": "IMAGE", "imageRef": "aabb"}],
+                }));
+                for _ in 0..8192 {
+                    let mut group = json!({"type": "GROUP"});
+                    group["children"] = Value::Array(vec![first.into_inner()]);
+                    first = OwnedValue(group);
+                }
+                let second = json!({"id": "1:3", "name": "Second", "type": "COMPONENT"});
+                let hidden = json!({
+                    "id": "1:4", "name": "Hidden", "type": "COMPONENT", "visible": false,
+                    "fills": [{"type": "IMAGE", "imageRef": "ccdd"}],
+                });
+                let mut root = OwnedValue(json!({"type": "FRAME"}));
+                root.0["children"] = Value::Array(vec![first.into_inner(), second, hidden]);
+
+                let icons = find_icons(&root, &Inventory::default());
+                let ids: Vec<_> = icons.iter().map(|icon| icon.node_id.as_str()).collect();
+                assert_eq!(ids, ["1:2", "1:3"]);
+
+                let mut fills = BTreeMap::new();
+                find_image_fills(&root, &mut fills);
+                assert_eq!(
+                    fills,
+                    BTreeMap::from([("aabb".into(), BTreeSet::from(["1:2".into()]))])
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 
     #[test]
     fn sha256_matches_the_standard_vectors() {
