@@ -1,11 +1,9 @@
-#![recursion_limit = "256"]
-
 //! NWS-2941: post-write compaction. The benchmark builds a synthetic
 //! 100,001-node file (never derived from a real one), pulls it twice —
 //! once with `FIGMOG_NO_COMPACT=1`, once compacted — and times cold CLI
 //! reads against each.
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -100,7 +98,7 @@ fn best(db: &Path, args: &[&str], n: usize) -> (Vec<u8>, Duration) {
     out
 }
 
-/// `cargo test --test compact -- --ignored --nocapture`
+/// `cargo test --test it compact:: -- --ignored --nocapture`
 #[test]
 #[ignore = "benchmark: pulls a 100,001-node synthetic file twice"]
 fn compaction_benchmark_100k_nodes_cold_cli_reads() {

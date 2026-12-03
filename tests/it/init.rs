@@ -1,12 +1,10 @@
-#![recursion_limit = "256"]
-
 //! `figmog init`, `figmog settings` and `figmog doctor` (NWS-2946), driven
 //! through the compiled binary in synthetic React + Tailwind repositories.
 //! Offline: the first pull reads a saved response (`--from-file`), Figma's
 //! REST API is a local synthetic server, and every "unreachable" endpoint
 //! is a closed loopback port.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};

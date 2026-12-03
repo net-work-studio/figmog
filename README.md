@@ -529,7 +529,7 @@ lives in the repo history: `docs/history/2026-08-16-figmog-bench.md`.
 opens the store. After a large pull figmog compacts the store (moves its
 writes out of fjall's journal), so that open no longer replays the whole
 journal. Synthetic 100,001-node file, best of 3 cold processes, 4-core
-Linux, `cargo test --test compact -- --ignored --nocapture`:
+Linux, `cargo test --test it compact:: -- --ignored --nocapture`:
 
 | command | before compaction | after |
 |---|---|---|
@@ -574,20 +574,27 @@ That needs a Rust toolchain and network access, since the build fetches
 
 ### Building release tarballs
 
-CI and release jobs run on Blacksmith, using Ubuntu 24.04 for Linux and
+CI and release jobs run on GitHub-hosted runners, which are free for this
+public repository: Ubuntu for Linux (24.04, pinned, for release builds) and
 macOS 15 on Apple Silicon for both macOS targets.
 
-CI runs tests, Clippy, formatting, and documentation checks on Ubuntu for
-pushes to `main` and pull requests. The same checks run on macOS only
-on demand via Actions → CI → Run workflow;
-select a branch to check macOS compatibility before merging when needed.
-From the GitHub CLI, run:
+CI runs formatting, Clippy, tests and documentation checks on Ubuntu for
+pull requests, and on both Ubuntu and macOS for pushes to `main`. To check
+macOS before merging, run it on demand via Actions → CI → Run workflow and
+select the branch. From the GitHub CLI, run:
 
 ```sh
-gh workflow run ci.yml --repo net-work-studio/figmog --ref main
+gh workflow run ci.yml --repo net-work-studio/figmog --ref <branch>
 ```
 
-New commits cancel older CI runs for the same event and ref. CI does not
+Changes that touch only docs, Markdown, `packages/react` or `examples/`
+skip the Rust CI. The separate React workflow runs `packages/react`'s
+typecheck, lint and tests (unit and Chromium) plus `examples/dev-plugin`'s
+end-to-end test whenever the package, the sample, `tests/fixtures/`, or the
+Rust sources change.
+
+New commits cancel older pull-request runs for the same branch; every push
+to `main` is checked. CI does not
 build release tarballs. The separate [Release workflow](https://github.com/net-work-studio/figmog/actions/workflows/release.yml)
 starts when a `v*` tag is pushed, or when a maintainer runs it manually.
 Merging a PR, bumping `Cargo.toml`, or having an existing tag does not start
@@ -651,9 +658,10 @@ figmog is licensed under AGPL-3.0-only. The full text is in
 If you want figmog under other terms, email hello@sanctuary.computer and we
 will talk.
 
-figmog depends on [`fold`](https://github.com/flowercomputers/bogkit) through
-a pinned git dependency, and upstream `bogkit` currently ships with no
-license file. Building and running figmog from source is fine. Publishing
+figmog depends on [`fold`](https://github.com/flowerornament/bogkit) through
+a pinned git dependency. The original `flowercomputers/bogkit` repository is
+no longer public, so the pin points at a public fork holding the same commit.
+`bogkit` ships with no license file. Building and running figmog from source is fine. Publishing
 binaries that embed `fold` more widely than this repo's own testing releases
 waits on upstream adding a license, which is a separate decision from
 figmog's own license.

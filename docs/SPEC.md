@@ -322,8 +322,8 @@ job. `compact::tests::a_crash_during_compaction_leaves_a_readable_store`
 aborts a child process after each step and re-reads every row.
 
 **Measured** (synthetic 100,001-node file, `figmog pull --from-file`,
-best of 3 cold CLI processes, 4-core Linux; `cargo test --test compact --
---ignored --nocapture`):
+best of 3 cold CLI processes, 4-core Linux; `cargo test --test it compact::
+-- --ignored --nocapture`):
 
 | command | journal replayed | compacted |
 |---|---|---|
@@ -1154,7 +1154,7 @@ The acceptance test measures relay spawn → owner launched → first answer
 at about 30 ms, and relay spawn → new owner → first read of an existing
 mirror at 40–65 ms (debug build, Linux, synthetic fixture).
 
-**Acceptance (tests/owner.rs).** Three worktrees (`git worktree add`), each
+**Acceptance (tests/it/owner.rs).** Three worktrees (`git worktree add`), each
 with its own relay, share one owner and read one mirror concurrently
 through relays and the CLI with no lock errors, and one edit on a
 synthetic Figma API causes exactly one pull. Also tested: 10 concurrent
@@ -1599,7 +1599,7 @@ action/primary → brand → ocean/500` and a GAP alias of a unitless FLOAT)
 exports to the golden `export.css` (tailwind) and `export.plain.css`
 (css); `modes.json` (Brand × Theme × Density with aliases across them, a
 dark-only alias cycle and an alias to a remote variable, `Brand/Globex`
-mapped to `.brand-globex`) to `modes.css` (`tests/tokens.rs`, which also
+mapped to `.brand-globex`) to `modes.css` (`tests/it/tokens.rs`, which also
 covers `diff`/`check` and the figmog.toml settings in a project;
 `FIGMOG_BLESS=1` regenerates the goldens).
 `packages/react/test/tokens.test.ts` compiles `export.css` and
@@ -2813,7 +2813,7 @@ border, two shadows, a text with a newline), with
 (the same plus unitless/`%` FLOATs), produce the golden `card.spec.json`
 (no hint) and `edge.spec.json` (with the Tailwind hint), and `tokens.css`
 (the token export of the edge variables)
-(`tests/spec.rs`; `FIGMOG_BLESS=1` regenerates them). The tests check
+(`tests/it/spec.rs`; `FIGMOG_BLESS=1` regenerates them). The tests check
 byte-identical output across runs and against `figmog call figmog_spec`,
 the issue's done-when line on both fixtures — every binding in the
 subtree, by pointer, appears in a token reference's `bound_at` or is
@@ -3008,7 +3008,7 @@ injects the project's map per call (an agent's own `map` argument wins).
 
 **Tests.** `src/map.rs` unit tests (every validation error's file and
 path, JSX rendering and escaping, partial reasons, nested overrides and
-slots, the suffix ambiguity); `tests/map.rs` on the synthetic
+slots, the suffix ambiguity); `tests/it/map.rs` on the synthetic
 `tests/fixtures/map/pricing.json` + `figmog.map.json` (the done-when:
 `spec` emits `<PricingCard badge tier="pro" title="Pro" />` for the
 covered instance and a partial mapping naming the hand-edited price for
@@ -3016,7 +3016,7 @@ the other, byte-identical across runs and against `figmog call
 figmog_spec` with the same `map`; `coverage` reports the unmapped
 components, the entry that's not in the mirror, a stale prop and a
 missing code file; invalid maps fail `check`, `coverage` and `spec` with
-the file and path); `tests/owner.rs` covers the relay's injection.
+the file and path); `tests/it/owner.rs` covers the relay's injection.
 
 ## 19. Asset pipeline (NWS-2952)
 
@@ -3200,15 +3200,15 @@ colors, current_color, removed}], images: [...], files: [{path, status:
 `<use>` targets, colors incl. implicit black and `currentColor`, JSX),
 `src/cli/assets.rs` (symlinks, simulated case-insensitive lookups, case
 renames, atomic writes), `serve::async_tests` (`renders: false` makes no
-render request), the multi-file manifest test in `tests/assets.rs`, `src/assets.rs` (SHA-256 vectors, sniffing, naming,
+render request), the multi-file manifest test in `tests/it/assets.rs`, `src/assets.rs` (SHA-256 vectors, sniffing, naming,
 discovery, plan determinism, collisions, opt-in `currentColor`, manifest
-validation); `tests/assets.rs` on the synthetic
+validation); `tests/it/assets.rs` on the synthetic
 `tests/fixtures/assets/icons.json` with seeded renders (the done-when: the
 icon set exports to React components — golden in
 `tests/fixtures/assets/export/` — and re-exporting changes no bytes and no
 mtimes; hostile SVG; foreign files, symlinks, `--force`; all-or-nothing
 and `--partial`; `spec` with and without the manifest);
-`tests/owner.rs` (export routed through the shared owner, the relay's
+`tests/it/owner.rs` (export routed through the shared owner, the relay's
 manifest injection); `examples/slice/app/test/icons.test.mjs` renders the
 golden components with React (react-dom/server) and checks repeated
 instances never share an id and every reference resolves inside its own

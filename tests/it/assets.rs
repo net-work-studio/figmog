@@ -1,5 +1,3 @@
-#![recursion_limit = "256"]
-
 //! `figmog assets export` (NWS-2952) end to end on a synthetic project,
 //! offline: `fixtures/assets/icons.json` (an `Icon` component set with
 //! four variants — a one-color stroked arrow, a one-color star with a clip
@@ -16,9 +14,9 @@
 //! components = "jsx"` and `current_color = true`); `examples/slice/app`'s
 //! `icons.test.mjs` renders those components with React to check that
 //! repeated instances never share an id. Regenerate after an intended
-//! change: `FIGMOG_BLESS=1 cargo test --test assets`.
+//! change: `FIGMOG_BLESS=1 cargo test --test it assets::`.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::fs;

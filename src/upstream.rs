@@ -11,7 +11,7 @@
 //! [`UpstreamMcp`] is the seam: [`HttpUpstream`] is the real client, and
 //! [`FakeUpstream`] is a scripted, `#[cfg(test)]`-only double this crate's
 //! own unit tests (`proxy.rs`, `serve.rs`) drive without a live desktop
-//! app. `tests/serve.rs`, a separate integration-test binary, rolls its
+//! app. `tests/it/serve.rs`, a separate integration-test binary, rolls its
 //! own in-process HTTP fake instead — it can't reach this module at all
 //! (`pub(crate)`).
 
@@ -346,7 +346,7 @@ fn parse_sse_last_event(body: &str) -> Result<Value, UpstreamError> {
 ///
 /// `#[cfg(test)]`, not merely `pub(crate)`: every driver of this type is a
 /// `#[cfg(test)] mod tests` block inside this crate itself (`proxy.rs`,
-/// `serve.rs`) — `tests/serve.rs` is a *separate* integration-test binary
+/// `serve.rs`) — `tests/it/serve.rs` is a *separate* integration-test binary
 /// that links `figmog` as an external crate (its `serve_e2e_*`-named tests
 /// drive an in-process HTTP fake it rolls itself, not this type) and
 /// couldn't reach a `pub(crate)` item regardless.

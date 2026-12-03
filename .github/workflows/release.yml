@@ -19,7 +19,8 @@ concurrency:
 
 jobs:
   resolve:
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       tag: ${{ steps.release.outputs.tag }}
       commit: ${{ steps.release.outputs.commit }}
@@ -46,13 +47,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: aarch64-apple-darwin
-            runner: blacksmith-6vcpu-macos-15
-          - target: x86_64-apple-darwin
-            runner: blacksmith-6vcpu-macos-15
-          - target: x86_64-unknown-linux-gnu
-            runner: blacksmith-4vcpu-ubuntu-2404
+          # Both macOS targets share one runner (x86_64 is cross-compiled on
+          # the Apple Silicon host), saving a macOS runner start per release.
+          - name: macos
+            runner: macos-15
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+          # Pinned, not ubuntu-latest: the runner's glibc (2.39) is the
+          # oldest glibc the Linux tarball runs on (see README, Install).
+          - name: linux
+            runner: ubuntu-24.04
+            targets: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -60,33 +66,38 @@ jobs:
         with:
           ref: ${{ needs.resolve.outputs.commit }}
 
-      - name: Install stable Rust with target
+      - name: Install stable Rust with targets
+        env:
+          TARGETS: ${{ matrix.targets }}
         run: |
+          rustup toolchain install stable --profile minimal
           rustup default stable
-          rustup target add ${{ matrix.target }}
+          read -ra targets <<< "$TARGETS"
+          rustup target add "${targets[@]}"
 
-      - name: cargo build --release
-        run: cargo build --release --locked --target ${{ matrix.target }}
-
-      - name: Strip binary
-        run: strip target/${{ matrix.target }}/release/figmog
-
-      - name: Package tarball
+      - name: Build, strip and package
         env:
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          TARGETS: ${{ matrix.targets }}
         run: |
-          tar czf "figmog-${RELEASE_TAG}-${{ matrix.target }}.tar.gz" \
-            -C target/${{ matrix.target }}/release figmog
+          read -ra targets <<< "$TARGETS"
+          for target in "${targets[@]}"; do
+            cargo build --release --locked --target "$target"
+            strip "target/$target/release/figmog"
+            tar czf "figmog-${RELEASE_TAG}-${target}.tar.gz" \
+              -C "target/$target/release" figmog
+          done
 
       - uses: actions/upload-artifact@v6
         with:
-          name: figmog-${{ matrix.target }}
-          path: "figmog-${{ needs.resolve.outputs.tag }}-${{ matrix.target }}.tar.gz"
+          name: figmog-${{ matrix.name }}
+          path: "figmog-${{ needs.resolve.outputs.tag }}-*.tar.gz"
           if-no-files-found: error
 
   publish:
     needs: [resolve, build]
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:

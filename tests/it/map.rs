@@ -1,5 +1,3 @@
-#![recursion_limit = "256"]
-
 //! The Figma → code component map (NWS-2949) end to end on a synthetic
 //! project: `fixtures/map/pricing.json` (a "Pricing card" component set
 //! with Tier=Free/Pro variants, a TEXT and a BOOLEAN property, two
@@ -12,7 +10,7 @@
 //! Done when: `spec` emits the mapped component with mapped props, and
 //! `coverage` reports the unmapped ones.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 

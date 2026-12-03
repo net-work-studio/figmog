@@ -1,12 +1,10 @@
-#![recursion_limit = "256"]
-
-mod common;
+use crate::common;
 
 use figmog::model::{Id, Rec};
 use figmog::vars::parse_variables_export;
 
 fn export() -> serde_json::Value {
-    serde_json::from_str(include_str!("fixtures/variables-export.json")).unwrap()
+    serde_json::from_str(include_str!("../fixtures/variables-export.json")).unwrap()
 }
 
 #[test]
@@ -156,7 +154,7 @@ fn reimport_removes_deleted_token_and_collection() {
         dir.path(),
         &db,
         "a.json",
-        include_bytes!("fixtures/variables-export.json"),
+        include_bytes!("../fixtures/variables-export.json"),
     );
     assert_eq!(first, json!({"imported": 3, "removed": 0}));
 
@@ -200,7 +198,7 @@ fn invalid_file_leaves_previous_snapshot_untouched() {
         dir.path(),
         &db,
         "good.json",
-        include_bytes!("fixtures/variables-export.json"),
+        include_bytes!("../fixtures/variables-export.json"),
     );
     let before = run_ok(&db, &["vars", "--snapshot"]);
     let status_before = run_ok(&db, &["status"]);
@@ -258,7 +256,7 @@ fn provenance_and_code_names_are_readable_in_vars() {
         dir.path(),
         &db,
         "rest.json",
-        include_bytes!("fixtures/variables-export.json"),
+        include_bytes!("../fixtures/variables-export.json"),
     );
     let snap = run_ok(&db, &["vars", "--snapshot"])["snapshot"].clone();
     assert_eq!(snap["format"], "rest");
@@ -299,7 +297,7 @@ fn snapshot_states_reported_in_vars_and_status() {
         dir.path(),
         &db,
         "a.json",
-        include_bytes!("fixtures/variables-export.json"),
+        include_bytes!("../fixtures/variables-export.json"),
     );
     assert_eq!(state(&db), "current");
 
@@ -406,7 +404,7 @@ fn import_with_non_object_entry_fails_and_keeps_snapshot() {
         dir.path(),
         &db,
         "good.json",
-        include_bytes!("fixtures/variables-export.json"),
+        include_bytes!("../fixtures/variables-export.json"),
     );
     let before = run_ok(&db, &["vars", "--snapshot"]);
 
@@ -442,7 +440,7 @@ fn import_only_store_reports_snapshot_in_status() {
         dir.path(),
         &db,
         "a.json",
-        include_bytes!("fixtures/variables-export.json"),
+        include_bytes!("../fixtures/variables-export.json"),
     );
     let status = run_ok(&db, &["status"]);
     assert_eq!(status["name"], Value::Null);
@@ -516,7 +514,7 @@ fn empty_import_needs_opt_in_and_dry_run_preserves_snapshot() {
         dir.path(),
         &db,
         "good.json",
-        include_bytes!("fixtures/variables-export.json"),
+        include_bytes!("../fixtures/variables-export.json"),
     );
     let before = run_ok(&db, &["vars", "--snapshot"]);
     let empty = br#"{"variables":{},"variableCollections":{}}"#;
@@ -550,7 +548,7 @@ fn dry_run_uninitialized_destination_does_not_create_a_store() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("new-db");
     let path = dir.path().join("valid.json");
-    std::fs::write(&path, include_bytes!("fixtures/variables-export.json")).unwrap();
+    std::fs::write(&path, include_bytes!("../fixtures/variables-export.json")).unwrap();
     for existing_directory in [false, true] {
         if existing_directory {
             std::fs::create_dir(&db).unwrap();

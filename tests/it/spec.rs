@@ -1,5 +1,3 @@
-#![recursion_limit = "256"]
-
 //! `figmog spec <node>` (NWS-2968, NWS-2947) end to end on synthetic
 //! files: `fixtures/spec/card.json` (an auto-layout card) and
 //! `fixtures/spec/edge.json` (the edge cases: negative spacing, wrap, grid,
@@ -12,9 +10,9 @@
 //! the golden outputs, and `fixtures/spec/tokens.css` the token export of
 //! the same variables (what `packages/react`'s browser test renders the
 //! edge spec's CSS with). To regenerate them after an intended change:
-//! `FIGMOG_BLESS=1 cargo test --test spec`.
+//! `FIGMOG_BLESS=1 cargo test --test it spec::`.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

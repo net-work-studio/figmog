@@ -6,6 +6,76 @@ use serde_json::json;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
+/// The `figmog` binary, for the unit test that drives the real CLI.
+///
+/// `CARGO_BIN_EXE_figmog` is only set for integration tests, and
+/// `assert_cmd::cargo::cargo_bin`'s fallback looks beside this test
+/// executable, which Cargo 1.100 no longer places next to the binaries. So
+/// derive the profile directory from the two layouts Cargo uses, and look
+/// for `figmog` there only (never further up, where an unpacked release
+/// could be picked up instead of the binary this build produced):
+///
+/// - `<profile>/deps/<test>` (Cargo before 1.100's build-dir layout)
+/// - `<profile>/build/figmog/<hash>/out/<test>` (since)
+///
+/// With a build directory separate from the target directory
+/// (`CARGO_BUILD_BUILD_DIR`), the binary is not under either, so set
+/// `CARGO_BIN_EXE_figmog` to it. A full `cargo test` builds the binary
+/// first; `cargo test --lib` alone may not.
+fn figmog_bin() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("CARGO_BIN_EXE_figmog") {
+        return path.into();
+    }
+    let exe = std::env::current_exe().unwrap();
+    profile_dir(&exe)
+        .map(|dir| dir.join(format!("figmog{}", std::env::consts::EXE_SUFFIX)))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "no figmog binary in the Cargo profile directory of {}: run `cargo test` \
+                 so Cargo builds it, or set CARGO_BIN_EXE_figmog",
+                exe.display()
+            )
+        })
+}
+
+/// The Cargo profile directory holding `test_exe`, if it sits in one of the
+/// layouts [`figmog_bin`] lists.
+fn profile_dir(test_exe: &std::path::Path) -> Option<&std::path::Path> {
+    let mut up = test_exe.ancestors().skip(1);
+    let parent = up.next()?;
+    let named = |dir: &std::path::Path, name: &str| dir.file_name() == Some(name.as_ref());
+    if named(parent, "deps") {
+        return parent.parent();
+    }
+    let (_hash, krate, build) = (up.next()?, up.next()?, up.next()?);
+    (named(parent, "out") && named(krate, "figmog") && named(build, "build"))
+        .then(|| build.parent())
+        .flatten()
+}
+
+#[test]
+fn profile_dir_accepts_only_cargo_layouts() {
+    use std::path::Path;
+    assert_eq!(
+        profile_dir(Path::new("/r/target/debug/deps/figmog-1a2b")),
+        Some(Path::new("/r/target/debug"))
+    );
+    assert_eq!(
+        profile_dir(Path::new(
+            "/r/target/debug/build/figmog/1a2b/out/figmog-1a2b"
+        )),
+        Some(Path::new("/r/target/debug"))
+    );
+    // Anything else, e.g. a split build dir's unrelated nesting, is refused
+    // rather than searched upward toward the checkout root.
+    assert_eq!(profile_dir(Path::new("/r/cache/x/figmog-1a2b")), None);
+    assert_eq!(
+        profile_dir(Path::new("/r/target/debug/build/other/1a2b/out/t")),
+        None
+    );
+}
+
 fn fixture(version: &str) -> Value {
     json!({"name": "Synthetic", "version": version, "lastModified": "2026-01-01T12:00:00Z",
         "document": {"id": "0:0", "name": version, "type": "DOCUMENT"}})
@@ -801,7 +871,7 @@ fn async_socket_cli_acknowledges_open_and_sync_before_worker_release() {
         )
     });
     let cli = |tool: &str, args: &str| {
-        let output = std::process::Command::new(assert_cmd::cargo::cargo_bin("figmog"))
+        let output = std::process::Command::new(figmog_bin())
             .args(["call", tool, "--args", args])
             .current_dir(_dir.path())
             .env("FIGMA_TOKEN", "")
@@ -820,7 +890,7 @@ fn async_socket_cli_acknowledges_open_and_sync_before_worker_release() {
         entered.recv_timeout(Duration::from_secs(5)).unwrap(),
         "fetch"
     );
-    let pending = std::process::Command::new(assert_cmd::cargo::cargo_bin("figmog"))
+    let pending = std::process::Command::new(figmog_bin())
         .args(["status"])
         .current_dir(_dir.path())
         .env("FIGMA_TOKEN", "")

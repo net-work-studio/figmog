@@ -1,8 +1,5 @@
-#![recursion_limit = "256"]
-
-mod common;
-#[path = "fixtures/deep_file.rs"]
-mod deep_file;
+use crate::common;
+use crate::deep_file;
 
 #[test]
 fn pulls_500_nested_frames_from_file() {

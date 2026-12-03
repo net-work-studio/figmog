@@ -1,0 +1,102 @@
+name: React
+
+# packages/react (typecheck, lint, unit and browser tests) and the
+# examples/dev-plugin end-to-end test against a real figmog binary. Runs only
+# when something those tests read changes: the package, the sample app, the
+# Rust golden token files the browser test compiles, the sample's synthetic
+# Figma file, or the figmog sources the end-to-end test drives.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'packages/react/**'
+      - 'examples/dev-plugin/**'
+      - 'tests/fixtures/**'
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/react.yml'
+  pull_request:
+    paths:
+      - 'packages/react/**'
+      - 'examples/dev-plugin/**'
+      - 'tests/fixtures/**'
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/react.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # PRs share one group per branch so a new push cancels the old run. Each
+  # main push gets its own group (run_id): a shared group keeps only one
+  # pending run, so a burst of merges would silently drop the middle ones.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  react:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            packages/react/package-lock.json
+            examples/dev-plugin/package-lock.json
+
+      - name: npm ci
+        run: |
+          npm ci --no-audit --no-fund --prefix packages/react
+          npm ci --no-audit --no-fund --prefix examples/dev-plugin
+
+      # Both projects pin the same Playwright, so one Chromium serves both.
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('packages/react/package-lock.json') }}
+
+      - name: Install Chromium
+        working-directory: packages/react
+        run: |
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" = "true" ]; then
+            npx playwright install-deps chromium
+          else
+            npx playwright install --with-deps chromium
+          fi
+
+      - name: packages/react typecheck, lint and test
+        working-directory: packages/react
+        run: |
+          npm run typecheck
+          npm run lint
+          npm test
+
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: cargo build
+        run: cargo build --locked
+
+      - name: examples/dev-plugin end-to-end test
+        working-directory: examples/dev-plugin
+        run: npm test

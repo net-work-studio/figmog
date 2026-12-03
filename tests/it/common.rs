@@ -127,7 +127,7 @@ pub fn fixture_v2() -> Value {
 }
 
 /// A second, small, distinct fixture — used by the multi-file `serve` e2e
-/// (`tests/serve.rs`) to prove `file`-argument routing actually reaches a
+/// (`tests/it/serve.rs`) to prove `file`-argument routing actually reaches a
 /// *different* mirror rather than always answering from the first one.
 /// Deliberately tiny (3 nodes) and textually disjoint from [`fixture_v1`]:
 /// its one TEXT node's `characters` contains "zephyr", a word that appears
@@ -174,7 +174,7 @@ pub fn fixture_with_geometry() -> Value {
 
 /// Materialize [`fixture_v1`] into a DB via `pull --from-file` and return the
 /// (tempdir, db-path) pair every read command — CLI or `serve` — needs.
-/// Shared so `tests/cli.rs` and `tests/serve.rs` build the same fixture the
+/// Shared so `tests/it/cli.rs` and `tests/it/serve.rs` build the same fixture the
 /// same way.
 #[allow(dead_code)] // not every test binary that includes this module calls it
 pub fn fixture_db() -> (tempfile::TempDir, std::path::PathBuf) {

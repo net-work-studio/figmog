@@ -1,5 +1,3 @@
-#![recursion_limit = "256"]
-
 //! End-to-end test of `figmog serve`: spawns the real compiled binary as a
 //! child process, drives it over stdin/stdout exactly as an MCP client
 //! would, and asserts on the JSON-RPC frames it writes back. Everything
@@ -8,7 +6,7 @@
 //! pieces are wired together correctly in the real process, including the
 //! stdin-EOF exit contract `--no-watch` mode relies on.
 
-mod common;
+use crate::common;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -3150,7 +3148,7 @@ fn serve_e2e_import_only_store_reports_variable_snapshot_before_first_pull() {
     let export = dir.path().join("vars.json");
     std::fs::write(
         &export,
-        include_bytes!("fixtures/variables-export.json").as_slice(),
+        include_bytes!("../fixtures/variables-export.json").as_slice(),
     )
     .unwrap();
     common::command()
@@ -3706,7 +3704,7 @@ fn routed_writers_match_the_direct_path_byte_for_byte() {
     let null_json = input("null.json", b"null");
     let vars = input(
         "vars.json",
-        include_bytes!("fixtures/variables-export.json").as_slice(),
+        include_bytes!("../fixtures/variables-export.json").as_slice(),
     );
     let empty_vars = input(
         "empty-vars.json",
@@ -3875,7 +3873,7 @@ fn db_flag_at_a_serve_owned_store_names_the_owner() {
     let vars = dir.path().join("vars.json");
     std::fs::write(
         &vars,
-        include_bytes!("fixtures/variables-export.json").as_slice(),
+        include_bytes!("../fixtures/variables-export.json").as_slice(),
     )
     .unwrap();
 
@@ -3982,8 +3980,7 @@ fn owner_vanishing_mid_write_reports_outcome_unknown_without_retry() {
 
 #[test]
 fn deep_tree_reads_over_socket_match_direct_cli() {
-    #[path = "fixtures/deep_file.rs"]
-    mod deep_file;
+    use crate::deep_file;
 
     const KEY: &str = "figmogdeepfixture01";
     let dir = tempfile::tempdir().unwrap();
@@ -4115,7 +4112,7 @@ fn routed_import_preview_does_not_initialize_another_missing_mirror() {
     handshake(&mut stdin, &rx);
     std::fs::write(dir.path().join(".figmog/current"), MISSING).unwrap();
     let export = dir.path().join("variables.json");
-    std::fs::write(&export, include_bytes!("fixtures/variables-export.json")).unwrap();
+    std::fs::write(&export, include_bytes!("../fixtures/variables-export.json")).unwrap();
     let output = common::command()
         .current_dir(dir.path())
         .arg("import-variables")
