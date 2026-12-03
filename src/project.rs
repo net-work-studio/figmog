@@ -2583,8 +2583,14 @@ default = "SyntheticConfigKey1"
             "gitdir: /nonexistent/figmog-gitdir",
         )
         .unwrap();
+        // Git's own wording varies by version ("not a git repository" before
+        // 2.56, "gitfile does not point to a valid repository" since), so
+        // check that discovery refused, not how Git phrased it.
         let error = Layout::discover(dir.path()).unwrap_err();
-        assert!(error.contains("not a git repository"), "{error}");
+        assert!(
+            error.contains("refusing a local mirror fallback"),
+            "{error}"
+        );
     }
 
     #[cfg(target_os = "linux")] // APFS rejects non-UTF-8 directory names.

@@ -6,6 +6,32 @@ use serde_json::json;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
+/// The `figmog` binary, for the unit test that drives the real CLI.
+///
+/// `CARGO_BIN_EXE_figmog` is only set for integration tests, and
+/// `assert_cmd::cargo::cargo_bin`'s fallback looks beside this test
+/// executable, which Cargo 1.100 no longer places next to the binaries (it
+/// builds into `target/<profile>/build/figmog/<hash>/out/`). So walk up from
+/// the test executable to the profile directory that holds `figmog`. A full
+/// `cargo test` builds the binary first; `cargo test --lib` alone may not.
+fn figmog_bin() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("CARGO_BIN_EXE_figmog") {
+        return path.into();
+    }
+    let exe = std::env::current_exe().unwrap();
+    let name = format!("figmog{}", std::env::consts::EXE_SUFFIX);
+    exe.ancestors()
+        .skip(1)
+        .map(|dir| dir.join(&name))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "no figmog binary above {}: run `cargo test` so Cargo builds it",
+                exe.display()
+            )
+        })
+}
+
 fn fixture(version: &str) -> Value {
     json!({"name": "Synthetic", "version": version, "lastModified": "2026-01-01T12:00:00Z",
         "document": {"id": "0:0", "name": version, "type": "DOCUMENT"}})
@@ -801,7 +827,7 @@ fn async_socket_cli_acknowledges_open_and_sync_before_worker_release() {
         )
     });
     let cli = |tool: &str, args: &str| {
-        let output = std::process::Command::new(assert_cmd::cargo::cargo_bin("figmog"))
+        let output = std::process::Command::new(figmog_bin())
             .args(["call", tool, "--args", args])
             .current_dir(_dir.path())
             .env("FIGMA_TOKEN", "")
@@ -820,7 +846,7 @@ fn async_socket_cli_acknowledges_open_and_sync_before_worker_release() {
         entered.recv_timeout(Duration::from_secs(5)).unwrap(),
         "fetch"
     );
-    let pending = std::process::Command::new(assert_cmd::cargo::cargo_bin("figmog"))
+    let pending = std::process::Command::new(figmog_bin())
         .args(["status"])
         .current_dir(_dir.path())
         .env("FIGMA_TOKEN", "")
