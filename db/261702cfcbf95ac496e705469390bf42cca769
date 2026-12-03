@@ -1,0 +1,21 @@
+src/serve/async_tests.rs
+  s_30dbe10397e4ca::t_f76ccdc060c127 9-34,830,849
+src/project.rs
+  s_30dbe10397e4ca::t_3ff48cba40aaaf 2586-2588,2590-2593
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "db261702cfcbf95ac496e705469390bf42cca769",
+  "prompts": {},
+  "sessions": {
+    "s_30dbe10397e4ca": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2dc2472c-7d0f-49ad-9711-99c1756cefa0",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "az3ta <24527778+az3ta@users.noreply.github.com>"
+    }
+  }
+}
