@@ -22,7 +22,7 @@ dependencies = [
 [[package]]
 name = "anny"
 version = "0.0.1"
-source = "git+https://github.com/flowercomputers/bogkit?rev=20f2ca50d5d06f51edfe8b8570c0fb48caf9eb81#20f2ca50d5d06f51edfe8b8570c0fb48caf9eb81"
+source = "git+https://github.com/flowerornament/bogkit?rev=20f2ca50d5d06f51edfe8b8570c0fb48caf9eb81#20f2ca50d5d06f51edfe8b8570c0fb48caf9eb81"
 
 [[package]]
 name = "anstream"
@@ -737,7 +737,7 @@ dependencies = [
 [[package]]
 name = "fold"
 version = "0.0.1"
-source = "git+https://github.com/flowercomputers/bogkit?rev=20f2ca50d5d06f51edfe8b8570c0fb48caf9eb81#20f2ca50d5d06f51edfe8b8570c0fb48caf9eb81"
+source = "git+https://github.com/flowerornament/bogkit?rev=20f2ca50d5d06f51edfe8b8570c0fb48caf9eb81#20f2ca50d5d06f51edfe8b8570c0fb48caf9eb81"
 dependencies = [
  "anny",
  "fjall",

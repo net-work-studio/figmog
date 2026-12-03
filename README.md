@@ -658,9 +658,10 @@ figmog is licensed under AGPL-3.0-only. The full text is in
 If you want figmog under other terms, email hello@sanctuary.computer and we
 will talk.
 
-figmog depends on [`fold`](https://github.com/flowercomputers/bogkit) through
-a pinned git dependency, and upstream `bogkit` currently ships with no
-license file. Building and running figmog from source is fine. Publishing
+figmog depends on [`fold`](https://github.com/flowerornament/bogkit) through
+a pinned git dependency. The original `flowercomputers/bogkit` repository is
+no longer public, so the pin points at a public fork holding the same commit.
+`bogkit` ships with no license file. Building and running figmog from source is fine. Publishing
 binaries that embed `fold` more widely than this repo's own testing releases
 waits on upstream adding a license, which is a separate decision from
 figmog's own license.
