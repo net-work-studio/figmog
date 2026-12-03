@@ -241,7 +241,8 @@ fn selector_delimiters_balanced(selector: &str) -> bool {
             '[' => closes.push(']'),
             '(' => closes.push(')'),
             ']' | ')' => {
-                if closes.pop() != Some(c) {
+                let open = closes.pop();
+                if open != Some(c) {
                     return false;
                 }
             }
